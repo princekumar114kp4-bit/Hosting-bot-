@@ -30,6 +30,8 @@ from urllib.parse import urlsplit, urljoin
 
 # --- Extra imports added by the upgrade ---
 from logging.handlers import RotatingFileHandler
+from flask import Flask, jsonify
+from threading import Thread
 
 
 # --- Configuration (environment variables) ---------------------------------
@@ -67,6 +69,7 @@ MAX_ZIP_FILES = _env_int('MAX_ZIP_FILES', 2000)          # max number of entries
 MAX_SCRIPT_LOG_MB = _env_int('MAX_SCRIPT_LOG_MB', 10)    # a script log above this is trimmed
 INSTALL_TIMEOUT = _env_int('INSTALL_TIMEOUT', 300)       # seconds allowed for pip / npm install
 LOG_LEVEL = os.environ.get('LOG_LEVEL', 'INFO').strip().upper()
+HEALTH_PORT = _env_int('PORT', 8080)
 
 # Folder setup
 def _pick_data_dir():
@@ -158,6 +161,7 @@ def _setup_logging():
     except OSError as exc:
         sys.stderr.write(f"Could not open the log file ({exc}); logging to console only.\n")
     # Libraries that are chatty at INFO level.
+    logging.getLogger('werkzeug').setLevel(logging.WARNING)
     logging.getLogger('urllib3').setLevel(logging.WARNING)
     root._demon_configured = True
 
@@ -203,7 +207,7 @@ REFERRAL_REWARD_DAYS = max(1, _env_int('REFERRAL_REWARD_DAYS', 7))
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v23'                      # shown in the start-up log and Bot Information: tells which code really runs
+BOT_VERSION = 'v23'                      # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -870,6 +874,109 @@ def sandbox_log_startup():
         logger.warning("Sandbox: only BASIC protection is possible on this server (not a real wall between users).")
     elif SANDBOX_MODE == 'off':
         logger.warning("Sandbox: switched OFF, hosted scripts can see everything this bot can see.")
+
+
+# --- Flask keep-alive + health endpoint ---
+app = Flask('demon_hosting_keepalive')
+
+
+@app.route('/')
+def home():
+    return "I am 👿 DEMON 👿 HOSTING BOT"
+
+
+@app.route('/health')
+def health():
+    try:
+        with STATE_LOCK:
+            running = sum(1 for info in bot_scripts.values()
+                          if info.get('process') and info['process'].poll() is None)
+            tracked = len(bot_scripts)
+        return jsonify(status='ok', version=BOT_VERSION, uptime_seconds=int(time.time() - HOST_START_TIME),
+                       scripts_running=running, scripts_tracked=tracked,
+                       users=len(active_users), polling_restarts=HEALTH_STATE['poll_restarts'],
+                       sandbox_mode=SANDBOX_MODE, isolation=('off' if SANDBOX_MODE == 'off' else _SANDBOX_STATE['level']),
+                       auto_backup=auto_backup_health())
+    except Exception:  # never let the health page crash
+        logger.exception("Health endpoint error")
+        return jsonify(status='error'), 500
+
+
+def run_flask():
+    """Keep-alive web server. If it stops or cannot start, it is tried again (the bot itself keeps running meanwhile)."""
+    delay = 5
+    while not SHUTDOWN_EVENT.is_set():
+        started = time.time()
+        try:
+            app.run(host='0.0.0.0', port=HEALTH_PORT, debug=False, use_reloader=False, threaded=True)
+        except (Exception, SystemExit):      # werkzeug can end the thread with SystemExit when the port is taken
+            logger.exception("Keep-alive web server stopped (port %s). The bot itself keeps running.", HEALTH_PORT)
+        if SHUTDOWN_EVENT.is_set():
+            break
+        delay = 5 if time.time() - started > 120 else min(delay * 2, 60)
+        logger.warning("Keep-alive web server is not up. Trying again in %ss.", delay)
+        SHUTDOWN_EVENT.wait(delay)
+
+
+# --- Self pinger: hits the bot's own public URL so free hosts (Render etc.) do not put it to sleep ---
+# Env: PING_URLS (comma separated; default RENDER_EXTERNAL_URL or http://127.0.0.1:PORT/health), PING_SECONDS (default 30)
+def _ping_targets():
+    raw = os.environ.get('PING_URLS', '').strip()
+    urls = [u.strip() for u in raw.split(',') if u.strip()]
+    if not urls:
+        ext = os.environ.get('RENDER_EXTERNAL_URL', '').strip().rstrip('/')
+        urls = [ext + '/health'] if ext else ['http://127.0.0.1:%s/health' % HEALTH_PORT]
+    return urls
+
+
+def run_pinger():
+    try:
+        seconds = max(10, int(os.environ.get('PING_SECONDS', '30')))
+    except ValueError:
+        seconds = 30
+    SHUTDOWN_EVENT.wait(20)                                   # let the web server come up first
+    while not SHUTDOWN_EVENT.is_set():
+        for url in _ping_targets():
+            try:
+                r = requests.get(url, timeout=20)
+                logger.info("Pinger: %s -> %s", url, r.status_code)
+            except Exception as e:
+                logger.warning("Pinger: %s failed (%s)", url, type(e).__name__)
+        SHUTDOWN_EVENT.wait(seconds)
+
+
+# --- Keep-busy: small steady CPU + disk + network activity so an idle-detecting host (Box etc.) sees the machine as active ---
+# Env: KEEP_BUSY (default 1, set 0 to turn off), BUSY_SECONDS (default 10)
+def run_keepbusy():
+    if os.environ.get('KEEP_BUSY', '1').strip() in ('0', 'false', 'no', 'off'):
+        return
+    try:
+        every = max(5, int(os.environ.get('BUSY_SECONDS', '10')))
+    except ValueError:
+        every = 10
+    beat_file = os.path.join(tempfile.gettempdir(), 'demon.txt')
+    SHUTDOWN_EVENT.wait(15)
+    while not SHUTDOWN_EVENT.is_set():
+        try:
+            end = time.time() + 0.5                       # about half a second of real CPU work
+            h = b'x'
+            while time.time() < end:
+                h = hashlib.sha256(h).digest()
+            with open(beat_file, 'w') as f:                # disk write
+                f.write(str(time.time()))
+            requests.get('https://www.google.com/generate_204', timeout=10)   # outbound network
+        except Exception as e:
+            logger.debug("Keep-busy tick failed (%s)", type(e).__name__)
+        SHUTDOWN_EVENT.wait(every)
+
+
+def keep_alive():
+    Thread(target=run_keepbusy, name="keep-busy", daemon=True).start()
+    t = Thread(target=run_flask, name="keepalive-web", daemon=True)
+    t.start()
+    logger.info("Keep-alive web server starting on port %s (health page: /health)", HEALTH_PORT)
+    Thread(target=run_pinger, name="self-pinger", daemon=True).start()
+    logger.info("Self pinger started (env PING_URLS / PING_SECONDS)")
 
 
 # --- Bot with safer Telegram calls -------------------------------------------
@@ -14000,6 +14107,7 @@ if __name__ == '__main__':
         sandbox_log_startup()        # find out (by really trying) how strong the isolation of hosted scripts can be here
     except Exception:
         logger.exception("Sandbox check failed; hosted scripts will run with the basic protections only")
+    keep_alive()
     start_watchdog()
     start_scheduled_restart()
     start_temp_ban()
