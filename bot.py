@@ -204,6 +204,10 @@ SCHEDULED_RESTART_OPTOUT = set()         # script keys that never get a schedule
 # REFERRAL_REWARD_DAYS days of subscription (premium file limit).
 REFERRALS_PER_REWARD = max(1, _env_int('REFERRALS_PER_REWARD', 3))
 REFERRAL_REWARD_DAYS = max(1, _env_int('REFERRAL_REWARD_DAYS', 7))
+# Referral lock for brand-new users: after the channel check, a new person must bring this many people through
+# their own link before hosting opens for them. 0 turns the lock off. Existing users are never locked.
+REFERRAL_LOCK_COUNT = max(0, _env_int('REFERRAL_LOCK_COUNT', 1))
+REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscription_status')
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
@@ -1197,9 +1201,30 @@ def ui_esc(value):
     return value if isinstance(value, UIRaw) else html_escape(str(value))
 
 
+# ---- Premium look: styled letters for titles and labels (one switch) -----------------------------------------------
+# Telegram cannot load custom fonts, so a title is written in Unicode bold-serif letters and a label in small-cap letters.
+# Only plain letters change. Digits, emoji, symbols, values and anything a person typed stay exactly as they are, and the
+# body text stays normal. To turn the styling off, set UI_FANCY = False: titles and labels go back to plain text.
+UI_FANCY = True
+_FANCY_BOLD_TITLE = {c: chr(0x1D400 + i) for i, c in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZ')}
+_FANCY_BOLD_TITLE.update({c: chr(0x1D41A + i) for i, c in enumerate('abcdefghijklmnopqrstuvwxyz')})
+# small caps: q and x have no small-capital letter in Unicode, so they stay as they are
+_FANCY_SMALL_CAPS = dict(zip('abcdefghijklmnopqrstuvwxyz', 'ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘqʀꜱᴛᴜᴠᴡxʏᴢ'))
+
+
+def ui_fancy(text, kind='title'):
+    """'title' -> bold serif letters, 'label' -> small-cap letters. Only plain text is changed: HTML (UIRaw), numbers,
+    emoji and symbols are returned as they are, and everything is returned unchanged when UI_FANCY is False."""
+    if not UI_FANCY or not isinstance(text, str) or isinstance(text, UIRaw):
+        return text
+    if kind == 'label':
+        return ''.join(_FANCY_SMALL_CAPS.get(ch.lower(), ch) if ch.isascii() and ch.isalpha() else ch for ch in text)
+    return ''.join(_FANCY_BOLD_TITLE.get(ch, ch) for ch in text)
+
+
 def ui_head(emoji, title, progress=None):
     """Header line + accent divider (full, or a real progress bar when progress=0..1 is given)."""
-    return f"<b>{emoji} {ui_esc(title)}</b>\n{ui_divider(emoji, progress)}"
+    return f"<b>{emoji} {ui_esc(ui_fancy(title))}</b>\n{ui_divider(emoji, progress)}"
 
 
 def ui_row(emoji, label, value, code=False, bold=True):
@@ -1209,12 +1234,12 @@ def ui_row(emoji, label, value, code=False, bold=True):
         shown = f'<code>{shown}</code>'
     elif bold:
         shown = f'<b>{shown}</b>'
-    return f"{emoji} {ui_esc(label)}: {shown}"
+    return f"{emoji} {ui_esc(ui_fancy(label, 'label'))}: {shown}"
 
 
 def ui_section(emoji, title):
     """A small heading inside a screen (preceded by an empty line)."""
-    return f"\n<b>{emoji} {ui_esc(title)}</b>"
+    return f"\n<b>{emoji} {ui_esc(ui_fancy(title))}</b>"
 
 
 def ui_note(text):
@@ -1516,7 +1541,7 @@ def ui_tag(state, text=None):
 def ui_meter(emoji, label, value, total, shown=None):
     """A usage row: 'emoji Label: shown' and a real bar line under it (inside <code> so the bars line up)."""
     txt = shown if shown is not None else f"{ui_num(value)} / {ui_limit(total)}"
-    return f"{emoji} {ui_esc(label)}: <b>{ui_esc(txt)}</b>\n<code>{ui_bar(value, total)}</code>"
+    return f"{emoji} {ui_esc(ui_fancy(label, 'label'))}: <b>{ui_esc(txt)}</b>\n<code>{ui_bar(value, total)}</code>"
 
 
 def ui_plan(user_id):
@@ -2197,6 +2222,10 @@ def _nav_clear_input(message):
 def _nav_stale(message):
     """Text that matches no key of the current keyboard: put the keyboard back."""
     chat_id = message.chat.id
+    gate = _new_user_gate(message.from_user.id, message.from_user.first_name)
+    if gate is not None:
+        bot.send_message(chat_id, gate[0], reply_markup=gate[1], parse_mode='HTML')
+        return
     st = _nav_get(chat_id)
     note = "Ye option ab available nahi hai. Neeche ke buttons se chuno 👇"
     if st and st.get('await'):
@@ -2328,9 +2357,11 @@ def _nav_convert_call(args, kwargs, chat_id):
 # chat, edits at least PM_TICK seconds apart, flood / "not modified" / any other error never reaches the caller,
 # a hard time cap, and finish()/fail() always replace the status with the final result. All drawing happens in one
 # small daemon thread through the plain TeleBot call, so a rate limit never blocks the real operation.
-PM_TICK = 1.5            # seconds between two edits of the same message
+PM_TICK = 1.2            # seconds between two edits of the same message (about one a second, safe for Telegram limits)
 PM_MAX_SECONDS = 900     # the animation stops by itself after this long (the final result still replaces it)
 PM_FRAMES = ('⏳', '⌛')
+PM_SPARKS = ('✦', '✧', '⋆', '✧')   # shimmer around the title: one sparkle per frame
+PM_SHIMMER = True        # False turns the sparkle off (hourglass and bar stay)
 _PM_LOCK = threading.Lock()
 _PM_ACTIVE = {}          # (chat_id, message_id) -> ProgressMessage that is animating that message
 _PM_CHATS = {}           # chat_id -> ProgressMessage (only one animation per chat)
@@ -2395,13 +2426,17 @@ class ProgressMessage:
         if tick is not None:
             self._tick = tick
         frame = PM_FRAMES[self._tick % len(PM_FRAMES)]
+        spark = PM_SPARKS[self._tick % len(PM_SPARKS)] if PM_SHIMMER else None
         lines = []
         if frac is not None:
-            lines.append(f"📊 Progress: <b>{ui_esc(done)}/{ui_esc(total)}</b>")
+            lines.append(f"📊 {ui_esc(ui_fancy('Progress', 'label'))}: <b>{ui_esc(done)}/{ui_esc(total)}</b>")
         if label:
             lines.append(ui_esc(str(label)[:300]) if not isinstance(label, UIRaw) else str(label))
         lines.append(f"⏱ {_pm_elapsed(time.time() - self._t0)}")
-        out = f"<b>{frame} {ui_esc(title)}</b>\n{ui_divider('⏳', frac)}\n" + '\n'.join(lines)
+        head = ui_esc(ui_fancy(title))
+        if spark:
+            head = f"{spark} {head} {spark}"
+        out = f"<b>{frame} {head}</b>\n{ui_divider('⏳', frac)}\n" + '\n'.join(lines)
         return ui_cap(_ui_card(out))
 
     # -- lifecycle --------------------------------------------------------------
@@ -2977,6 +3012,9 @@ def _ensure_extra_tables(c):
     c.execute('''CREATE TABLE IF NOT EXISTS referrals
                  (referred_id INTEGER PRIMARY KEY, referrer_id INTEGER, created_at TEXT)''')
     c.execute('CREATE INDEX IF NOT EXISTS idx_referrals_referrer ON referrals (referrer_id)')
+    # New users who are still behind the referral lock: they may bring referrals while locked.
+    c.execute('''CREATE TABLE IF NOT EXISTS referral_lock_pending
+                 (user_id INTEGER PRIMARY KEY, created_at TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS scheduled_restart_optout
                  (script_key TEXT PRIMARY KEY, set_by INTEGER, set_date TEXT)''')
     # Admin user management: hosting suspension and temporary bans.
@@ -4162,7 +4200,10 @@ def remember_referral_payload(message):
 def record_referral(referrer_id, referred_id):
     """Save one referral. Returns the referrer's new total, or None when it does not count
     (self-referral, unknown or banned referrer, or this user was already referred)."""
-    if referrer_id == referred_id or referrer_id not in active_users or referrer_id in banned_users:
+    if referrer_id == referred_id or referrer_id in banned_users:
+        return None
+    # A referrer still behind the referral lock may bring people in as well: that is how they unlock.
+    if referrer_id not in active_users and not _lock_pending_exists(referrer_id):
         return None
     with DB_LOCK:
         conn = db_connect()
@@ -4213,6 +4254,133 @@ def credit_referral(new_user_id):
         _safe_send(referrer_id, msg)
     except Exception:
         logger.exception("Could not credit the referral of %s", new_user_id)
+
+
+# --- Referral lock for brand-new users ---
+def _has_db_record(user_id):
+    """True when this person already exists anywhere in the database (added, files, subscription, limit, ban).
+    On a database error it says True, so nobody is locked out by mistake."""
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            row = conn.execute(
+                'SELECT 1 FROM active_users WHERE user_id = ? '
+                'UNION ALL SELECT 1 FROM user_files WHERE user_id = ? '
+                'UNION ALL SELECT 1 FROM subscriptions WHERE user_id = ? '
+                'UNION ALL SELECT 1 FROM user_limits WHERE user_id = ? '
+                'UNION ALL SELECT 1 FROM banned_users WHERE user_id = ? LIMIT 1',
+                (user_id, user_id, user_id, user_id, user_id)).fetchone()
+            return row is not None
+        except sqlite3.Error as e:
+            logger.error(f"❌ SQLite error checking user {user_id}: {e}")
+            return True
+        finally: conn.close()
+
+
+def _is_brand_new_user(user_id):
+    """A person who has never been added to the bot (not in the list of users, no database record)."""
+    if user_id in active_users:
+        return False
+    return not _has_db_record(user_id)
+
+
+def _lock_pending_save(user_id):
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            conn.execute('INSERT OR IGNORE INTO referral_lock_pending (user_id, created_at) VALUES (?, ?)',
+                         (user_id, datetime.now().isoformat()))
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error(f"❌ SQLite error saving referral lock for {user_id}: {e}")
+        finally: conn.close()
+
+
+def _lock_pending_delete(user_id):
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            conn.execute('DELETE FROM referral_lock_pending WHERE user_id = ?', (user_id,))
+            conn.commit()
+        except sqlite3.Error as e:
+            logger.error(f"❌ SQLite error clearing referral lock for {user_id}: {e}")
+        finally: conn.close()
+
+
+def _lock_pending_exists(user_id):
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            return conn.execute('SELECT 1 FROM referral_lock_pending WHERE user_id = ?', (user_id,)).fetchone() is not None
+        except sqlite3.Error as e:
+            logger.error(f"❌ SQLite error reading referral lock for {user_id}: {e}")
+            return False
+        finally: conn.close()
+
+
+def referral_lock_message(user_id):
+    """(text, markup) telling a locked new user how many people to bring in through their link."""
+    total = count_referrals(user_id)
+    link = get_referral_link(user_id)
+    need = max(0, REFERRAL_LOCK_COUNT - total)
+    lines = [ui_row('👥', 'Referrals', f"{min(total, REFERRAL_LOCK_COUNT)}/{REFERRAL_LOCK_COUNT}"),
+             ui_row('🎯', 'Abhi baaki', f"{need} more"),
+             f"<code>{ui_bar(min(total, REFERRAL_LOCK_COUNT), REFERRAL_LOCK_COUNT)}</code>"]
+    if link:
+        lines.append(ui_row('🔗', 'Aapka link', link, code=True))
+    text = ui_info('Pehle Referral Complete Karo',
+                   'Naye user ke liye hosting abhi band hai. Apne link se dost join karwao, phir Check dabao.',
+                   *lines,
+                   foot=f"{REFERRAL_LOCK_COUNT} dost is link se join karenge tab hosting khulegi.")
+    markup = NavMenu()
+    markup.add(NavButton('✅ Check', callback_data='referral_lock_check'))
+    markup.add(NavButton('👥 Referral', callback_data='referral'))
+    return text, markup
+
+
+def _notify_owner_new_user(user_id, user_name):
+    try:
+        owner_notification = ui_msg('🎉', 'New User Joined',
+                                    ui_row('👤', 'Name', user_name),
+                                    ui_row('🆔', 'ID', user_id, code=True))
+        bot.send_message(OWNER_ID, owner_notification, parse_mode='HTML')
+    except Exception as e:
+        logger.error(f"⚠️ Failed to notify owner about new user {user_id}: {e}")
+
+
+def _new_user_gate(user_id, user_name):
+    """(text, markup) to show instead of the hosting features, or None when this person may go on.
+    Only brand-new people are stopped: first the channel check, then the referral lock. Everyone else,
+    admins included, passes straight through. Credit for the person who invited them is given here,
+    once they have passed the channel check."""
+    if REFERRAL_LOCK_COUNT <= 0 or user_id in admin_ids or not _is_brand_new_user(user_id):
+        return None
+    is_subscribed, not_joined = check_mandatory_subscription(user_id)
+    if not is_subscribed:
+        return create_subscription_check_message(not_joined)
+    credit_referral(user_id)
+    if count_referrals(user_id) >= REFERRAL_LOCK_COUNT:
+        _lock_pending_delete(user_id)
+        add_active_user(user_id)
+        _notify_owner_new_user(user_id, user_name)
+        return None
+    _lock_pending_save(user_id)
+    return referral_lock_message(user_id)
+
+
+def referral_lock_check_callback(call):
+    """The Check button of the referral lock: open the account once enough people have joined through the link."""
+    user = call.from_user
+    gate = _new_user_gate(user.id, user.first_name)
+    if gate is None:
+        bot.answer_callback_query(call.id, "✅ Account khul gaya hai!")
+        _logic_send_welcome(call.message, actor=user)
+        return
+    bot.answer_callback_query(call.id, "Abhi referral poora nahi hua.")
+    try:
+        bot.edit_message_text(gate[0], call.message.chat.id, call.message.message_id, reply_markup=gate[1], parse_mode='HTML')
+    except Exception:
+        bot.send_message(call.message.chat.id, gate[0], reply_markup=gate[1], parse_mode='HTML')
 
 
 def add_admin_db(admin_id, added_by):
@@ -8439,10 +8607,12 @@ def _main_menu_text(user_name, user_id, user_status, days_left, current_files, l
                              '🛡️ Isolated sandbox for every user'),
                   foot='Pick an option from the control panel below.', brand=True, tip='general')
 
-def _logic_send_welcome(message):
-    user_id = message.from_user.id
+def _logic_send_welcome(message, actor=None):
+    # actor: the person who pressed a button. In a button's message the sender is the bot itself, so pass the real user.
+    who = actor or message.from_user
+    user_id = who.id
     chat_id = message.chat.id
-    user_name = message.from_user.first_name
+    user_name = who.first_name
 
     logger.info(f"Welcome request from user_id: {user_id}")
     remember_referral_payload(message)   # /start ref_<id>: remember who sent this person (credited once they are in)
@@ -8461,6 +8631,11 @@ def _logic_send_welcome(message):
 
     if bot_locked and user_id not in admin_ids:
         bot.send_message(chat_id, MSG_LOCKED, parse_mode='HTML')
+        return
+
+    gate = _new_user_gate(user_id, user_name)   # brand-new people: referral lock until they bring enough people
+    if gate is not None:
+        bot.send_message(chat_id, gate[0], reply_markup=gate[1], parse_mode='HTML')
         return
 
     if user_id not in active_users:
@@ -8524,6 +8699,11 @@ def _logic_upload_file(message):
         bot.reply_to(message, MSG_LOCKED, parse_mode='HTML')
         return
 
+    gate = _new_user_gate(user_id, message.from_user.first_name)
+    if gate is not None:
+        bot.reply_to(message, gate[0], reply_markup=gate[1], parse_mode='HTML')
+        return
+
     file_limit = get_user_file_limit(user_id)
     current_files = get_user_file_count(user_id)
     if current_files >= file_limit:
@@ -8546,7 +8726,12 @@ def _logic_check_files(message):
         subscription_message, markup = create_subscription_check_message(not_joined)
         bot.reply_to(message, subscription_message, reply_markup=markup, parse_mode='HTML')
         return
-        
+
+    gate = _new_user_gate(user_id, message.from_user.first_name)
+    if gate is not None:
+        bot.reply_to(message, gate[0], reply_markup=gate[1], parse_mode='HTML')
+        return
+
     text, menu = _files_view(user_id)
     bot.reply_to(message, text, reply_markup=menu, parse_mode='HTML')
 
@@ -8594,6 +8779,10 @@ def _logic_contact_owner(message):
 
 def _logic_manual_install(message):
     """Handle manual installation request from user"""
+    gate = _new_user_gate(message.from_user.id, message.from_user.first_name)
+    if gate is not None:
+        bot.reply_to(message, gate[0], reply_markup=gate[1], parse_mode='HTML')
+        return
     manual_install_module_init(message)
 
 def _logic_help(message):
@@ -9092,6 +9281,10 @@ def handle_file_upload_doc(message):
     """Run the upload; when it ends without showing a new keyboard (rejected, error),
     put the main menu back so no stale Cancel/upload keys are left on screen."""
     chat_id = message.chat.id
+    gate = _new_user_gate(message.from_user.id, message.from_user.first_name)
+    if gate is not None:
+        bot.reply_to(message, gate[0], reply_markup=gate[1], parse_mode='HTML')
+        return
     before = (_nav_get(chat_id) or {}).get('seq', 0)
     try:
         _handle_file_upload_doc_body(message)
@@ -9263,7 +9456,15 @@ def _handle_callbacks(call):
     if bot_locked and user_id not in admin_ids and data not in ['back_to_main', 'speed', 'stats', 'check_subscription_status', 'manual_install']:
         bot.answer_callback_query(call.id, "⚠️ Bot locked by admin.", show_alert=True)
         return
-        
+
+    # Brand-new people: the referral lock stops every hosting button until they bring enough people in.
+    if data not in REFERRAL_LOCK_OPEN_CALLBACKS and user_id not in admin_ids:
+        gate = _new_user_gate(user_id, call.from_user.first_name)
+        if gate is not None:
+            bot.answer_callback_query(call.id, "Pehle referral complete karo.")
+            bot.send_message(call.message.chat.id, gate[0], reply_markup=gate[1], parse_mode='HTML')
+            return
+
     try:
         if data == 'upload': upload_callback(call)
         elif data == 'gh_start': gh_start_callback(call)
@@ -9282,6 +9483,7 @@ def _handle_callbacks(call):
         elif data == 'speed': speed_callback(call)
         elif data == 'user_account': user_account_callback(call)
         elif data == 'referral': referral_callback(call)
+        elif data == 'referral_lock_check': referral_lock_check_callback(call)
         elif data.startswith('srt_'): scheduled_restart_toggle_callback(call)
         elif data == 'my_running': my_running_callback(call)
         elif data == 'user_help': user_help_callback(call)
@@ -13849,7 +14051,7 @@ def check_subscription_status_callback(call):
         bot.answer_callback_query(call.id, "✅ You are subscribed to all required channels!", show_alert=True)
         # Show main menu
         try:
-            _logic_send_welcome(call.message)
+            _logic_send_welcome(call.message, actor=call.from_user)
         except Exception:
             back_to_main_callback(call)
     else:
