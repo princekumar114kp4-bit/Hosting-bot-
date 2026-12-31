@@ -11,7 +11,8 @@ from telebot import types
 import time
 import itertools
 import collections
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from queue import Queue
 import psutil
 import sqlite3
 import logging
@@ -59,6 +60,9 @@ OWNER_ID = _env_int('OWNER_ID', 8597878282)
 ADMIN_ID = _env_int('ADMIN_ID', 8439335625)
 YOUR_USERNAME = os.environ.get('YOUR_USERNAME', 'U_BOTS_u').strip() or 'U_BOTS_u'
 UPDATE_CHANNEL = os.environ.get('UPDATE_CHANNEL', 'U_BOT_CHANNEL').strip() or 'U_BOT_CHANNEL'
+# Log group: joins, uploads, start/stop and security events are posted here. The bot must be a member of the group
+# (admin, so it can post). A public @username or a numeric chat id both work. LOG_GROUP='' (empty) switches the log off.
+LOG_GROUP_CHAT = os.environ.get('LOG_GROUP', '@U_BOTS_Chats').strip()
 FREE_USER_LIMIT = _env_int('FREE_USER_LIMIT', 5)
 SUBSCRIBED_USER_LIMIT = _env_int('SUBSCRIBED_USER_LIMIT', 10)
 ADMIN_LIMIT = float('inf')
@@ -211,7 +215,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v24'                      # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v25'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -256,7 +260,7 @@ PENDING_ZIP_MAX_TOTAL = 10  # never keep more than this many archives waiting in
 # Settings that only the hosting bot itself needs. A hosted script never gets them (it can still set its own
 # variables of the same name with the Environment button, those are added after this cleaning).
 HOST_ONLY_ENV = frozenset({
-    'OWNER_ID', 'ADMIN_ID', 'YOUR_USERNAME', 'UPDATE_CHANNEL', 'BOT_DATA_DIR', 'LOG_LEVEL',
+    'OWNER_ID', 'ADMIN_ID', 'YOUR_USERNAME', 'UPDATE_CHANNEL', 'BOT_DATA_DIR', 'LOG_LEVEL', 'LOG_GROUP',
     'FREE_USER_LIMIT', 'SUBSCRIBED_USER_LIMIT', 'MAX_UPLOAD_MB', 'MAX_UNZIPPED_MB', 'MAX_ZIP_FILES',
     'MAX_AUTO_RESTARTS', 'SCHEDULED_RESTART_HOURS', 'REFERRALS_PER_REWARD', 'REFERRAL_REWARD_DAYS',
     'DATABASE_URL', 'AI_PROVIDER', 'AI_MODEL', 'AI_BASE_URL',
@@ -2977,6 +2981,107 @@ bot = SafeTeleBot(BOT_TOKEN, threaded=True, num_threads=20, skip_pending=True,
                   exception_handler=GlobalErrorHandler())
 
 
+# ---- Group log: joins, uploads, start/stop and security events go to LOG_GROUP_CHAT as a premium card ---------------
+# Cards are queued and posted by ONE background thread, paced by LOG_GROUP_GAP_SECONDS, so a slow or failing group
+# never slows a user's request. The card is built here, not by SafeTeleBot, so its layout stays exact.
+# Nothing in this block may raise into the bot: a failed post is logged by type name only and dropped.
+LOG_GROUP_GAP_SECONDS = 3
+LOG_GROUP_TZ = timezone(timedelta(hours=5, minutes=30))
+# event -> (icon in the title, title, accent key for the status dot)
+LOG_GROUP_EVENTS = {
+    'join': ('🎉', 'New User Joined', '🎉'),
+    'upload': ('📤', 'File Uploaded', 'ℹ'),
+    'start': ('▶️', 'Bot Started', '▶'),
+    'stop': ('🛑', 'Bot Stopped', '🛑'),
+    'security': ('🚨', 'Security Incident', '❌'),
+    'ban': ('🚫', 'User Banned', '🚫'),
+    'unban': ('✅', 'User Unbanned', '✅'),
+}
+_LOG_GROUP_QUEUE = Queue(maxsize=300)
+_LOG_GROUP_LOCK = threading.Lock()
+_LOG_GROUP_THREAD = None
+
+
+def _log_group_post(text):
+    """Send one card. A 429 (rate limit) waits the time Telegram asks for and retries once."""
+    try:
+        telebot.TeleBot.send_message(bot, LOG_GROUP_CHAT, text, parse_mode='HTML',
+                                     disable_web_page_preview=True, timeout=15)
+    except Exception as exc:
+        if getattr(exc, 'error_code', None) != 429:
+            raise
+        time.sleep(min(_retry_after_seconds(exc) + 1, 60))
+        telebot.TeleBot.send_message(bot, LOG_GROUP_CHAT, text, parse_mode='HTML',
+                                     disable_web_page_preview=True, timeout=15)
+
+
+def _log_group_worker():
+    while True:
+        text = _LOG_GROUP_QUEUE.get()
+        try:
+            _log_group_post(text)
+        except Exception as exc:
+            logger.warning("Group log post failed (%s)", type(exc).__name__)
+        finally:
+            _LOG_GROUP_QUEUE.task_done()
+        time.sleep(LOG_GROUP_GAP_SECONDS)
+
+
+def _ensure_log_group_worker():
+    global _LOG_GROUP_THREAD
+    with _LOG_GROUP_LOCK:
+        if _LOG_GROUP_THREAD is None or not _LOG_GROUP_THREAD.is_alive():
+            _LOG_GROUP_THREAD = threading.Thread(target=_log_group_worker, name='group-log', daemon=True)
+            _LOG_GROUP_THREAD.start()
+
+
+def _group_log_card(event_type, user_id=None, name=None, username=None, rows=(), note=None):
+    """The premium HTML card: title + accent line, a quote block with the rows, an optional note, time and brand."""
+    icon, title, accent = LOG_GROUP_EVENTS[event_type]
+    uid = None
+    try:
+        uid = int(user_id) if user_id is not None else None
+    except (TypeError, ValueError):
+        uid = None
+    body = []
+    if uid is not None or name:
+        shown_name = name or 'User'
+        if uid is not None:
+            mention = ui_raw(f'<a href="tg://user?id={uid}">{ui_esc(shown_name)}</a>')
+        else:
+            mention = shown_name
+        body.append(ui_row('👤', 'Name', mention, bold=False))
+    if uid is not None:
+        body.append(ui_row('🆔', 'User ID', str(uid), code=True))
+    if username:
+        body.append(ui_row('🔗', 'Username', '@' + str(username).lstrip('@'), code=True))
+    for row in rows:
+        body.append(ui_row(*row))
+    stamp = datetime.now(LOG_GROUP_TZ).strftime('%d %b %Y, %I:%M %p IST')
+    out = f"<b>{icon} {ui_esc(ui_fancy(title))}</b>\n{ui_divider(accent)}"
+    if body:
+        out += '\n<blockquote>' + '\n'.join(body) + '</blockquote>'
+    if note:
+        out += '\n' + ui_note(note)
+    out += f"\n\n🕒 <i>{stamp}</i>\n{ui_brand()}"
+    return ui_cap(redact_secrets(out))
+
+
+def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), note=None):
+    """Queue one premium card for the log group. Never raises and never waits: a full queue drops the card.
+    rows: (emoji, label, value) or (emoji, label, value, code=True). Returns False when the log is off or dropped."""
+    try:
+        if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS:
+            return False
+        text = _group_log_card(event_type, user_id=user_id, name=name, username=username, rows=rows, note=note)
+        _ensure_log_group_worker()
+        _LOG_GROUP_QUEUE.put_nowait(text)
+        return True
+    except Exception as exc:
+        logger.warning("Group log skipped (%s)", type(exc).__name__)
+        return False
+
+
 # --- Command Button Layouts ---
 COMMAND_BUTTONS_LAYOUT_USER_SPEC = [
     ["📢 Updates Channel"],
@@ -3527,6 +3632,12 @@ def security_incident(uid, what, owner_id=None, file_name=None):
                 bot.send_message(admin, text, parse_mode='HTML')
             except Exception as e:
                 logger.error(f"Security: could not notify {admin}: {e}")
+    security_rows = [('🎯', 'Tried to reach', what_short, True)]
+    if owner_id is not None:
+        security_rows.append(('📦', 'Owner of item', str(owner_id), True))
+    security_rows.append(('🗑️', 'File removed', removed if removed else 'None'))
+    security_rows.append(('⛔', 'Action', 'New ban, bots stopped' if first_time else 'Already banned, bots stopped'))
+    send_group_log('security', user_id=uid, rows=security_rows)
     return first_time
 
 def _sec_blocked_update(update):
@@ -7552,6 +7663,10 @@ def _gh_finish(ctx, main):
         raise
     _gh_say(ctx, summary + ('\n✅ Deploy ho gaya. Details neeche wale message mein hain.' if ok
                             else '\n⚠️ Deploy poora nahi hua. Reason neeche bheja gaya hai.'))
+    if ok:
+        send_group_log('upload', user_id=user_id, name=ctx.get('uploader'),
+                       rows=[('📄', 'File', str(zip_name), True), ('🧩', 'Type', 'ZIP'),
+                             ('💾', 'Size', f"{len(data) / 1024:.1f} KB"), ('📥', 'Source', 'GitHub deploy')])
     if not ok and err:
         _safe_send(chat_id, ui_warn('Upload Problem', ui_esc(err)))
 
@@ -8774,8 +8889,10 @@ def _logic_send_welcome(message, actor=None):
                                         ui_row('👤', 'Name', user_name),
                                         ui_row('🆔', 'ID', user_id, code=True))
             bot.send_message(OWNER_ID, owner_notification, parse_mode='HTML')
-        except Exception as e: 
+        except Exception as e:
             logger.error(f"⚠️ Failed to notify owner about new user {user_id}: {e}")
+        send_group_log('join', user_id=user_id, name=user_name, username=getattr(who, 'username', None),
+                       rows=[('📊', 'Total users', str(len(active_users)))])
 
     file_limit = get_user_file_limit(user_id)
     current_files = get_user_file_count(user_id)
@@ -9438,6 +9555,12 @@ def _handle_direct_upload(message, user_id, chat_id, file_name, file_ext, data, 
     (file size, file count, safe archive extraction) are done before this and inside _deploy_upload."""
     file_type = file_ext[1:]
     ok, err = _deploy_upload(user_id, file_name, file_type, data, message)
+    if ok:
+        who = getattr(message, 'from_user', None)
+        send_group_log('upload', user_id=user_id, name=getattr(who, 'first_name', None),
+                       username=getattr(who, 'username', None),
+                       rows=[('📄', 'File', str(file_name), True), ('🧩', 'Type', file_type.upper()),
+                             ('💾', 'Size', f"{len(data) / 1024:.1f} KB"), ('📥', 'Source', 'Direct upload')])
     if not ok and err:
         _safe_send(chat_id, ui_warn('Upload Problem', ui_esc(err)))
 
@@ -11071,13 +11194,19 @@ def start_bot_callback(call):
         # Otherwise the panel keeps showing "Starting" with a Start button after the script is already up.
         launcher.join(timeout=LAUNCH_WAIT_SECONDS)
         time.sleep(0.5)
-        is_now_running = is_bot_running(script_owner_id, file_name) 
+        is_now_running = is_bot_running(script_owner_id, file_name)
         if is_now_running:
             status_text = '🟢 Running'
         elif launcher.is_alive():
             status_text = '🟡 Still starting (installing modules?). Open Check Files again in a moment'
         else:
             status_text = '🔴 Not running. See the message above or the logs'
+        if is_now_running:
+            by_admin = requesting_user_id != script_owner_id
+            send_group_log('start', user_id=script_owner_id,
+                           rows=[('📄', 'File', file_name, True), ('🧩', 'Type', file_type.upper()),
+                                 ('👮', 'Started by', 'Admin' if by_admin else 'Owner of the file')],
+                           note=('Started by an admin from the panel.' if by_admin else None))
         try:
             bot.edit_message_text(
                 _control_panel_text(script_owner_id, file_name, file_type, status_text),
@@ -11152,6 +11281,11 @@ def stop_bot_callback(call):
             kill_process_tree(process_info)
             _forget_script(script_key); logger.info(f"Removed {script_key} from running after stop.")
         else: logger.warning(f"Script {script_key} running by psutil but not in bot_scripts dict.")
+        by_admin = requesting_user_id != script_owner_id
+        send_group_log('stop', user_id=script_owner_id,
+                       rows=[('📄', 'File', file_name, True), ('🧩', 'Type', str(file_type).upper()),
+                             ('👮', 'Stopped by', 'Admin' if by_admin else 'Owner of the file')],
+                       note=('Stopped by an admin from the panel.' if by_admin else None))
 
         try:
             bot.edit_message_text(
@@ -12097,6 +12231,8 @@ def process_ban_user(message):
         if user_id in admin_ids: bot.reply_to(message, ui_warn('Not Allowed', 'Cannot ban admin.', foot='Pick a different user.'), parse_mode='HTML'); return
         
         if ban_user_db(user_id, reason, admin_id):
+            send_group_log('ban', user_id=user_id, rows=[('📝', 'Reason', str(reason)[:200]),
+                                                        ('👮', 'By admin', str(admin_id), True)])
             bot.reply_to(message, ui_ok('User Banned', ui_row('👤', 'User', user_id, code=True), ui_row('📝', 'Reason', reason)), parse_mode='HTML')
             # Stop all scripts for banned user
             autostart_clear(owner_id=user_id)
@@ -12433,6 +12569,9 @@ def _um_do_ban(user_id, reason, admin_id, until=None, exclude_chat=None):
         return "already banned permanently"
     if not ban_user_db(user_id, reason, admin_id, until=until):
         return "database error"
+    send_group_log('ban', user_id=user_id, rows=[('📝', 'Reason', str(reason)[:200]),
+                                                ('⏳', 'Duration', 'Temporary' if until is not None else 'Permanent'),
+                                                ('👮', 'By admin', str(admin_id), True)])
     try:
         _stop_user_scripts(user_id)
     except Exception:
