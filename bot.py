@@ -211,7 +211,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v23'                      # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v24'                      # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -2788,7 +2788,10 @@ class SafeTeleBot(telebot.TeleBot):
         fresh = [u for u in updates if not _update_already_seen(getattr(u, 'update_id', None))]
         if len(fresh) != len(updates):
             logger.info("Dropped %s re-delivered update(s)", len(updates) - len(fresh))
-        return super().process_new_updates(fresh)
+        allowed = [u for u in fresh if not _sec_blocked_update(u)]
+        if len(allowed) != len(fresh):
+            logger.info("Dropped %s update(s) from banned users", len(fresh) - len(allowed))
+        return super().process_new_updates(allowed)
 
     def send_document(self, *args, **kwargs):
         args, kwargs = self._nav_args(args, kwargs)
@@ -3427,6 +3430,129 @@ def create_subscription_check_message(not_joined_channels):
 def is_user_banned(user_id):
     """Check if user is banned"""
     return user_id in banned_users
+
+# ---- Security layer: nobody reaches another user's files, the bot's own folders, or paths outside storage ----
+_SEC_NOTICE_AT = {}
+_SEC_OWNED_PREFIXES = ('file_', 'start_', 'stop_', 'restart_', 'delete_', 'logs_', 'envm_', 'envv_', 'enva_',
+                       'envd_', 'envk_', 'envc_', 'envy_', 'srt_', 'ubk_', 'ubr_')
+
+def _sec_user_path(owner_id, file_name):
+    """Real path of file_name inside owner_id's own hosting folder, or None if it is not a plain file there."""
+    try:
+        if not isinstance(file_name, str) or not file_name or len(file_name) > 255:
+            return None
+        if file_name in ('.', '..') or any(c in file_name for c in ('/', '\\', '\x00')):
+            return None
+        base = os.path.realpath(UPLOAD_BOTS_DIR)
+        folder = os.path.realpath(get_user_folder(owner_id))
+        if os.path.dirname(folder) != base:
+            return None
+        candidate = os.path.join(folder, file_name)
+        if os.path.islink(candidate):
+            return None
+        real = os.path.realpath(candidate)
+        if os.path.dirname(real) != folder or real == os.path.realpath(__file__):
+            return None
+        return real
+    except Exception:
+        return None
+
+def _sec_victim_file(owner_id, tail):
+    """The registered hosted file of owner_id that tail names exactly (or ends with, for env-key buttons), else None."""
+    if owner_id is None or not tail:
+        return None
+    names = [e[0] if isinstance(e, (list, tuple)) else e for e in user_files.get(owner_id, [])]
+    hits = [n for n in names if isinstance(n, str) and (tail == n or tail.endswith('_' + n))]
+    return max(hits, key=len) if hits else None
+
+def _sec_callback_check(uid, data):
+    """(owner_id, tail, why) when a button points at another user's files or climbs out of a folder; else None."""
+    if not isinstance(data, str) or uid in admin_ids:
+        return None
+    for prefix in _SEC_OWNED_PREFIXES:
+        if data.startswith(prefix):
+            head, _, tail = data[len(prefix):].partition('_')
+            if not head.isdigit():
+                return None
+            owner = int(head)
+            if owner != uid:
+                return (owner, tail, "another user's files")
+            if tail in ('.', '..') or any(c in tail for c in ('/', '\\', '\x00')):
+                return (owner, tail, "a path outside the bot folder")
+            return None
+    return None
+
+def security_incident(uid, what, owner_id=None, file_name=None):
+    """Someone reached for files that are not theirs, or for the bot's own folders.
+    Bans them (admins and the owner are never touched), stops their bots, removes the one hosted file they
+    reached for if it really is another user's registered file inside storage, and tells the owner and admins.
+    Returns True if the person was newly banned."""
+    if uid is None or uid in admin_ids or uid == OWNER_ID:
+        logger.warning(f"Security: access attempt by admin/owner {uid} not acted on ({what})")
+        return False
+    first_time = not is_user_banned(uid)
+    stamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    what_short = str(what)[:120]
+    ban_user_db(uid, f"Security: tried to reach {what_short}"[:200], banned_by=0)
+    autostart_clear(owner_id=uid)
+    for entry in list(user_files.get(uid, [])):
+        name = entry[0] if isinstance(entry, (list, tuple)) else entry
+        key = f"{uid}_{name}"
+        RESTART_STATE.setdefault(key, {"attempts": 0, "manual_stop": False})["manual_stop"] = True
+        info = bot_scripts.get(key)
+        if info:
+            try: kill_process_tree(info)
+            except Exception as e: logger.error(f"Security: could not stop {key}: {e}")
+        _forget_script(key)
+    removed = None
+    victim = _sec_victim_file(owner_id, file_name) if (owner_id is not None and owner_id != uid) else None
+    if victim and _sec_user_path(owner_id, victim):
+        try:
+            if _delete_user_file_core(owner_id, victim):
+                removed = victim
+        except Exception as e:
+            logger.error(f"Security: removing attempted file failed: {e}")
+    logger.warning(f"Security: user {uid} blocked and banned ({what_short}); owner={owner_id}; removed={removed}")
+    if first_time:
+        text = ("🚨 <b>Security alert</b>\n"
+                f"User ID: <code>{uid}</code>\n"
+                f"Tried to reach: {html_escape(what_short)}\n"
+                + (f"Owner of that item: <code>{owner_id}</code>\n" if owner_id is not None else "")
+                + (f"File removed: {html_escape(removed)}\n" if removed else "File removed: none\n")
+                + f"Time: {stamp}\n"
+                f"Action: user banned and their bots stopped.\n"
+                f"Unban with /unban {uid}")
+        for admin in set(admin_ids) | {OWNER_ID}:
+            try:
+                bot.send_message(admin, text, parse_mode='HTML')
+            except Exception as e:
+                logger.error(f"Security: could not notify {admin}: {e}")
+    return first_time
+
+def _sec_blocked_update(update):
+    """True when the update comes from a banned user (not an admin). Such updates are dropped;
+    the person gets a short notice at most once a minute."""
+    for attr in ('message', 'edited_message', 'callback_query', 'channel_post', 'edited_channel_post',
+                 'inline_query', 'chosen_inline_result', 'poll_answer', 'my_chat_member', 'chat_member',
+                 'chat_join_request', 'shipping_query', 'pre_checkout_query'):
+        obj = getattr(update, attr, None)
+        if obj is None:
+            continue
+        uid = getattr(getattr(obj, 'from_user', None), 'id', None)
+        if uid is None or uid in admin_ids or not is_user_banned(uid):
+            return False
+        now = time.time()
+        if now - _SEC_NOTICE_AT.get(uid, 0) > 60:
+            _SEC_NOTICE_AT[uid] = now
+            try:
+                if attr == 'callback_query':
+                    bot.answer_callback_query(obj.id, "❌ You are banned from using this bot.", show_alert=True)
+                elif attr == 'message' and getattr(obj.chat, 'type', '') == 'private':
+                    bot.send_message(obj.chat.id, MSG_BANNED, parse_mode='HTML')
+            except Exception:
+                pass
+        return True
+    return False
 
 def ban_user_db(user_id, reason, banned_by, until=None):
     """Ban a user. `until` (a datetime) makes it a temporary ban that the temp-ban loop lifts by itself;
@@ -7776,9 +7902,11 @@ def _process_zip_file_impl(zip_path, user_id, user_folder, file_name_zip, messag
             for member in archive_items:
                 _norm_name = member.filename.replace(chr(92), '/')
                 if _norm_name.startswith('/') or '..' in _norm_name.split('/') or (len(_norm_name) > 1 and _norm_name[1] == ':'):
+                    security_incident(user_id, "an archive with paths outside its folder")
                     raise zipfile.BadZipFile(f"Zip has unsafe path: {member.filename}")
                 member_path = os.path.realpath(os.path.join(root_dir, member.filename))
                 if os.path.commonpath((root_dir, member_path)) != root_dir:
+                    security_incident(user_id, "an archive with paths outside its folder")
                     raise zipfile.BadZipFile(f"Zip has unsafe path: {member.filename}")
                 # Reject symlink entries; they can redirect extracted paths.
                 unix_mode = (member.external_attr >> 16) & 0o170000
@@ -9230,6 +9358,44 @@ def command_manual_install(message): _logic_manual_install(message)
 @bot.message_handler(commands=['admininstall'])
 def command_admin_install(message): _logic_admin_install(message)
 
+@bot.message_handler(commands=['bans'])
+def list_bans_command(message):
+    """Owner only: who is banned, and why."""
+    if message.from_user.id != OWNER_ID:
+        return
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            rows = conn.execute('SELECT user_id, reason FROM banned_users ORDER BY ban_date DESC').fetchall()
+        except sqlite3.Error as e:
+            logger.error(f"Could not read bans: {e}")
+            rows = []
+        finally:
+            conn.close()
+    if not rows:
+        bot.send_message(message.chat.id, ui_ok('Banned Users', 'Nobody is banned right now.'), parse_mode='HTML')
+        return
+    lines = [f"{uid} - {html_escape(str(reason or '-'))[:80]}" for uid, reason in rows[:50]]
+    bot.send_message(message.chat.id, ui_ok('Banned Users', *lines, foot='Unban with /unban 123456789'), parse_mode='HTML')
+
+@bot.message_handler(commands=['unban'])
+def unban_command(message):
+    """Owner only: /unban <user id>."""
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or '').split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, ui_err('Unban', 'Use: /unban 123456789'), parse_mode='HTML')
+        return
+    target = int(parts[1])
+    if not is_user_banned(target):
+        bot.send_message(message.chat.id, ui_err('Unban', f'User {target} is not banned.'), parse_mode='HTML')
+        return
+    if unban_user_db(target):
+        bot.send_message(message.chat.id, ui_ok('Unbanned', f'User {target} can use the bot again.'), parse_mode='HTML')
+    else:
+        bot.send_message(message.chat.id, ui_err('Unban', 'Could not unban right now. Try again.'), parse_mode='HTML')
+
 @bot.message_handler(commands=['ping'])
 def ping(message):
     user_id = message.from_user.id
@@ -9438,6 +9604,14 @@ def _handle_callbacks(call):
     # Check if user is banned
     if is_user_banned(user_id) and data not in ['back_to_main']:
         bot.answer_callback_query(call.id, "❌ You are banned from using this bot.", show_alert=True)
+        return
+
+    # Security: a button that points at another user's files, or climbs out of a folder, is an intrusion
+    hit = _sec_callback_check(user_id, data)
+    if hit:
+        owner_id, tail, why = hit
+        security_incident(user_id, why, owner_id, tail)
+        bot.answer_callback_query(call.id, "🚫 Access denied. Your account has been blocked.", show_alert=True)
         return
 
     # Allow subscription check and back to main without subscription
@@ -10250,7 +10424,8 @@ def _dbf_guard(call, owner, script, write=False):
         _dbf_deny(call, "❌ You are banned from using this bot.")
         return None
     if uid != owner:
-        _dbf_deny(call, "⚠️ Sirf apne bots ke data files dekh sakte ho.")
+        security_incident(uid, "another user's data file", owner, script)
+        _dbf_deny(call, "🚫 Access denied. Your account has been blocked.")
         return None
     if script not in _dbf_script_names(owner):
         _dbf_deny(call, "⚠️ File not found.")
