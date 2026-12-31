@@ -27,6 +27,7 @@ import secrets
 import stat as _dbf_stat
 import hmac
 import io
+import ast
 from urllib.parse import urlsplit, urljoin
 
 # --- Extra imports added by the upgrade ---
@@ -208,14 +209,14 @@ SCHEDULED_RESTART_OPTOUT = set()         # script keys that never get a schedule
 # REFERRAL_REWARD_DAYS days of subscription (premium file limit).
 REFERRALS_PER_REWARD = max(1, _env_int('REFERRALS_PER_REWARD', 3))
 REFERRAL_REWARD_DAYS = max(1, _env_int('REFERRAL_REWARD_DAYS', 7))
-# Referral lock for brand-new users: after the channel check, a new person must bring this many people through
-# their own link before hosting opens for them. 0 turns the lock off. Existing users are never locked.
-REFERRAL_LOCK_COUNT = max(0, _env_int('REFERRAL_LOCK_COUNT', 1))
+# Referral lock for brand-new users: v26 sets it to 0, so the lock is OFF and nobody needs referrals to host.
+# Referral tracking and rewards still work. Existing users are never locked either way.
+REFERRAL_LOCK_COUNT = 0
 REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscription_status')
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v25'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v27'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -270,17 +271,23 @@ HOST_ONLY_ENV = frozenset({
 })
 
 
+# Only these host variables reach hosted scripts (everything else, including every token or key, is left out).
+CHILD_ENV_NAMES = frozenset({
+    'PATH', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'TMPDIR', 'TEMP', 'TMP', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
+    'CURL_CA_BUNDLE', 'NODE_PATH', 'NODE_OPTIONS', 'VIRTUAL_ENV', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+    'ALL_PROXY', 'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_CACHE_DIR', 'NPM_CONFIG_REGISTRY', 'SYSTEMROOT', 'COMSPEC',
+})
+CHILD_ENV_PREFIXES = ('LC_', 'XDG_', 'NODE_')
+
+
 def child_env():
-    """Environment given to hosted user scripts: same as ours but WITHOUT the hosting bot's secrets and settings."""
-    env = dict(os.environ)
-    for name in list(env):
+    """Environment given to hosted user scripts: an allow-list of harmless settings only. The hosting bot's tokens,
+    keys, passwords, owner settings and home folder are never passed on."""
+    env = {}
+    for name, value in os.environ.items():
         upper = name.upper()
-        if upper in ('BOT_TOKEN', 'TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN', 'AI_API_KEY', 'OPENAI_API_KEY') \
-                or upper in HOST_ONLY_ENV \
-                or upper.endswith(('_BOT_TOKEN', '_API_KEY', '_SECRET', '_SECRET_KEY', '_PASSWORD',
-                                   '_TOKEN', '_ACCESS_KEY', '_PRIVATE_KEY')) \
-                or upper.startswith(('DEMON_', 'HOST_SECRET')):
-            env.pop(name, None)
+        if upper in CHILD_ENV_NAMES or upper.startswith(CHILD_ENV_PREFIXES):
+            env[name] = value
     env.setdefault('PYTHONUNBUFFERED', '1')
     return env
 
@@ -2981,25 +2988,27 @@ bot = SafeTeleBot(BOT_TOKEN, threaded=True, num_threads=20, skip_pending=True,
                   exception_handler=GlobalErrorHandler())
 
 
-# ---- Group log: joins, uploads, start/stop and security events go to LOG_GROUP_CHAT as a premium card ---------------
+# ---- Group log: joins, uploads, start/stop, bans and security events go to LOG_GROUP_CHAT as a premium card ----------
 # Cards are queued and posted by ONE background thread, paced by LOG_GROUP_GAP_SECONDS, so a slow or failing group
-# never slows a user's request. The card is built here, not by SafeTeleBot, so its layout stays exact.
-# Nothing in this block may raise into the bot: a failed post is logged by type name only and dropped.
+# never slows a user's request. The queue only holds plain data; the card (HTML, redaction, 4096 cap) and any name
+# lookup happen in that worker thread. Nothing in this block may raise into the bot.
 LOG_GROUP_GAP_SECONDS = 3
 LOG_GROUP_TZ = timezone(timedelta(hours=5, minutes=30))
-# event -> (icon in the title, title, accent key for the status dot)
+LOG_GROUP_BANNER = '⚡ <b>DEMON HOSTING · LIVE LOG</b>'
+# event -> (badge emoji, badge text, accent key for the status dot)
 LOG_GROUP_EVENTS = {
-    'join': ('🎉', 'New User Joined', '🎉'),
-    'upload': ('📤', 'File Uploaded', 'ℹ'),
-    'start': ('▶️', 'Bot Started', '▶'),
-    'stop': ('🛑', 'Bot Stopped', '🛑'),
-    'security': ('🚨', 'Security Incident', '❌'),
-    'ban': ('🚫', 'User Banned', '🚫'),
-    'unban': ('✅', 'User Unbanned', '✅'),
+    'join': ('🎉', 'NEW USER', '🎉'),
+    'upload': ('📦', 'FILE HOSTED', 'ℹ'),
+    'start': ('🚀', 'BOT STARTED', '▶'),
+    'stop': ('🛑', 'BOT STOPPED', '🛑'),
+    'security': ('🚨', 'SECURITY ALERT', '❌'),
+    'ban': ('🔨', 'BAN', '🚫'),
+    'unban': ('✅', 'UNBAN', '✅'),
 }
 _LOG_GROUP_QUEUE = Queue(maxsize=300)
 _LOG_GROUP_LOCK = threading.Lock()
 _LOG_GROUP_THREAD = None
+_LOG_GROUP_NAMES = {}                    # user id -> first name, asked from Telegram once (worker thread only)
 
 
 def _log_group_post(text):
@@ -3015,10 +3024,28 @@ def _log_group_post(text):
                                      disable_web_page_preview=True, timeout=15)
 
 
+def _log_group_name(uid):
+    """First name of a user, for a card that was not given one (e.g. security cards). Asked from Telegram once and
+    remembered. Returns '' on any failure. Only called from the log worker thread, so a slow lookup never blocks a user."""
+    if uid in _LOG_GROUP_NAMES:
+        return _LOG_GROUP_NAMES[uid]
+    name = ''
+    try:
+        chat = telebot.TeleBot.get_chat(bot, uid)
+        name = str(getattr(chat, 'first_name', '') or '')[:64]
+    except Exception as exc:
+        logger.info("Group log: name lookup skipped (%s)", type(exc).__name__)
+    if len(_LOG_GROUP_NAMES) > 2000:
+        _LOG_GROUP_NAMES.clear()
+    _LOG_GROUP_NAMES[uid] = name
+    return name
+
+
 def _log_group_worker():
     while True:
-        text = _LOG_GROUP_QUEUE.get()
+        event_type, fields = _LOG_GROUP_QUEUE.get()
         try:
+            text = _group_log_card(event_type, **fields)
             _log_group_post(text)
         except Exception as exc:
             logger.warning("Group log post failed (%s)", type(exc).__name__)
@@ -3036,13 +3063,17 @@ def _ensure_log_group_worker():
 
 
 def _group_log_card(event_type, user_id=None, name=None, username=None, rows=(), note=None):
-    """The premium HTML card: title + accent line, a quote block with the rows, an optional note, time and brand."""
-    icon, title, accent = LOG_GROUP_EVENTS[event_type]
+    """The premium HTML card: banner, accent divider, event badge, a quote block with the fields (name as a tap-able
+    mention, IDs in monospace, running user count), an expandable note, time in IST and the footer with the version.
+    Every value is escaped and secrets are redacted; the whole card stays under Telegram's 4096 characters."""
+    badge_icon, badge, accent = LOG_GROUP_EVENTS[event_type]
     uid = None
     try:
         uid = int(user_id) if user_id is not None else None
     except (TypeError, ValueError):
         uid = None
+    if not name and uid is not None:
+        name = _log_group_name(uid)
     body = []
     if uid is not None or name:
         shown_name = name or 'User'
@@ -3057,14 +3088,16 @@ def _group_log_card(event_type, user_id=None, name=None, username=None, rows=(),
         body.append(ui_row('🔗', 'Username', '@' + str(username).lstrip('@'), code=True))
     for row in rows:
         body.append(ui_row(*row))
+    body.append(ui_row('👥', 'Users on bot', str(len(active_users))))
     stamp = datetime.now(LOG_GROUP_TZ).strftime('%d %b %Y, %I:%M %p IST')
-    out = f"<b>{icon} {ui_esc(ui_fancy(title))}</b>\n{ui_divider(accent)}"
-    if body:
-        out += '\n<blockquote>' + '\n'.join(body) + '</blockquote>'
+    out = [LOG_GROUP_BANNER, ui_divider(accent), f"{badge_icon} <b>{badge}</b>"]
+    out.append('<blockquote>' + '\n'.join(body) + '</blockquote>')
     if note:
-        out += '\n' + ui_note(note)
-    out += f"\n\n🕒 <i>{stamp}</i>\n{ui_brand()}"
-    return ui_cap(redact_secrets(out))
+        out.append(f"<blockquote expandable>{ui_esc(note)}</blockquote>")
+    out.append('')
+    out.append(f"🕒 <i>{stamp}</i>")
+    out.append(f"<i>⚡ Demon Hosting · {BOT_VERSION}</i>")
+    return ui_cap(redact_secrets('\n'.join(out)))
 
 
 def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), note=None):
@@ -3073,9 +3106,9 @@ def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), 
     try:
         if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS:
             return False
-        text = _group_log_card(event_type, user_id=user_id, name=name, username=username, rows=rows, note=note)
+        fields = {'user_id': user_id, 'name': name, 'username': username, 'rows': list(rows), 'note': note}
         _ensure_log_group_worker()
-        _LOG_GROUP_QUEUE.put_nowait(text)
+        _LOG_GROUP_QUEUE.put_nowait((event_type, fields))
         return True
     except Exception as exc:
         logger.warning("Group log skipped (%s)", type(exc).__name__)
@@ -3135,6 +3168,8 @@ def _ensure_extra_tables(c):
                  (script_key TEXT PRIMARY KEY, owner_id INTEGER, file_name TEXT, file_type TEXT, set_date TEXT)''')
     c.execute('''CREATE TABLE IF NOT EXISTS scan_strikes
                  (user_id INTEGER PRIMARY KEY, strikes INTEGER DEFAULT 0, last_file TEXT, last_reason TEXT, last_date TEXT)''')
+    c.execute('''CREATE TABLE IF NOT EXISTS scan_allow
+                 (sha TEXT PRIMARY KEY, owner_id INTEGER, file_name TEXT, set_date TEXT)''')
 
 
 def init_db():
@@ -3354,6 +3389,11 @@ def _safe_send(chat_id, text, **kwargs):
 def _deploy_upload(user_id, file_name, file_type, data, reply_obj):
     """Store an upload and start it through the normal launch path. Returns (ok, error_text)."""
     user_folder = get_user_folder(user_id)
+    if file_type != 'zip':
+        _check = scan_upload(file_name, data)
+        if _check['level'] == 'HIGH':
+            scan_enforce(user_id, _check, delete=False)
+            return False, 'This file was refused by the safety check.'
     if file_type == 'zip':
         temp_dir = tempfile.mkdtemp(prefix=f'user_{user_id}_zip_')
         try:
@@ -3387,16 +3427,215 @@ def _start_hosted(owner_id, file_name, file_type, reply_obj):
 
 
 # ---- launch gate ------------------------------------------------------------------------------
+# ---- harmful-code check (v27) -----------------------------------------------------------------
+# Reads the text of every script in a user's folder and never runs it. HIGH: an upload is refused, or the
+# hosted files are deleted and the uploader is banned (staff are only warned). MEDIUM: nothing starts; the
+# owner and admins are told, and the owner can allow one exact file (by fingerprint) with /allowfile.
+# A determined author can still hide code, so this is one layer among several (run-time watch, sandbox).
+SCAN_EXTS = ('.py', '.js', '.mjs', '.cjs', '.sh')
+SCAN_MAX_FILES = 300
+SCAN_MAX_BYTES = 2 * 1024 * 1024
+_SCAN_WALK_RE = re.compile(r'os\.walk|os\.scandir|os\.listdir|\.rglob\(|glob\.glob\(|\.iterdir\(|readdir\(')
+_SCAN_SEND_RE = re.compile(r'sendDocument|send_document|requests\.post|urlopen|ftplib|smtplib|\.upload\(|api\.telegram\.org/bot\d')
+_SCAN_RULES = [
+    ("reads other users' hosting folders", 'HIGH',
+     re.compile(r'upload_bots|sandbox_data|bot_data\.db|IROTECH|host_tmp|/proc/(?:self|\d+|1)/(?:environ|mem|root|cwd|fd)')),
+    ('walks the whole disk', 'HIGH',
+     re.compile(r"""(?:os\.walk|os\.scandir|os\.listdir|glob\.glob|\.rglob|\.glob|\.iterdir)\s*\(\s*[rfbu]?['"]/(?:[*'"]|home|root|etc|var|proc|srv|opt|mnt|media|boot|sys)"""
+                r"""|Path\(\s*[rfbu]?['"]/['"]\s*\)\s*\.(?:rglob|glob|iterdir)""")),
+    ('reads system secrets', 'HIGH',
+     re.compile(r'/etc/shadow|/root/\.(?:ssh|bash_history|aws|docker|gnupg|config)|\.ssh/id_(?:rsa|ed25519|ecdsa)|\.aws/credentials|/proc/self/environ')),
+    ('reads saved passwords or wallets', 'HIGH',
+     re.compile(r'Login Data|key4\.db|logins\.json|Local Extension Settings|wallet\.dat|Cookies\.sqlite')),
+    ('opens a remote shell', 'HIGH',
+     re.compile(r'pty\.spawn|dup2\(\s*\w+(?:\.\w+)*\.fileno\(\)|/bin/(?:ba)?sh\s+-i\b|bash\s+-i\s*>&|\bnc\s+(?:-\w*e|-c)\b|\bncat\b[^\n]*\s-e\s')),
+    ('mining software', 'HIGH',
+     re.compile(r'xmrig|stratum\+(?:tcp|ssl)://|minerd|cryptonight|nicehash', re.I)),
+    ('tries to gain root', 'HIGH',
+     re.compile(r'os\.setuid\(\s*0\s*\)|os\.seteuid\(\s*0\s*\)|chmod\s+(?:u\+s|[24]7[57]{2})\b|\bsudo\s+(?:-S\b|su\b|chmod\b|chown\b|rm\b|cat\b|bash\b|sh\b|-i\b)')),
+    ('wipes the disk', 'HIGH',
+     re.compile(r"""\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*\s+/(?:\s|['"*]|$)|rmtree\(\s*[rfbu]?['"]/['"]|\bmkfs\.\w+|\bdd\s+if=/dev/(?:zero|urandom)\s+of=/dev/""")),
+    ('hides its code', 'MEDIUM',
+     re.compile(r"""(?:exec|eval)\s*\(\s*(?:base64\.|zlib\.|marshal\.|codecs\.decode|bytes\.fromhex|compile\(|atob\(|Buffer\.from|unescape\()"""
+                r"""|\bmarshal\.loads\(|__import__\(\s*['"](?:base64|zlib|marshal)""")),
+    ('downloads and runs a script', 'MEDIUM',
+     re.compile(r'(?:curl|wget)\s[^\n|]*\|\s*(?:sudo\s+)?(?:ba|z)?sh\b')),
+    ('kills other processes', 'MEDIUM',
+     re.compile(r'pkill\s+-9|killall\s|kill\s+-9\s+-1\b|os\.kill\(\s*1\s*,')),
+]
+_SCAN_NAME_RE = re.compile(r'(?:^|[\W_])(stealer|keylog\w*|ddos|grabber|exploit|hack|hacker|miner|rootkit|backdoor)(?=[\W_]|$)', re.I)
+_SCAN_ALLOWED = set()     # sha256 of exact MEDIUM files the owner allowed (HIGH is never allowed)
+_SCAN_ALERTED = set()
+
+
+def _scan_text(file_name, text):
+    """Rule hits (level, rule) for one script's text. Uses the parsed strings of Python files too, so split strings do not hide a word."""
+    found = set()
+    # Quoted pieces joined with + or side by side are checked as one word too ('upl' + 'oad_bots').
+    blobs = [text, re.sub(r"""['\"]\s*(?:\+\s*)?['\"]""", '', text)]
+    if file_name.lower().endswith('.py'):
+        try:
+            tree = ast.parse(text)
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            tree = None
+        if tree is not None:
+            blobs.append('\n'.join(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('eval', 'exec') \
+                        and node.args and not isinstance(node.args[0], ast.Constant):
+                    found.add(('MEDIUM', 'runs code built at run time'))
+                    break
+    full = '\n'.join(blobs)
+    for rule, level, rx in _SCAN_RULES:
+        if rx.search(full):
+            found.add((level, rule))
+    if _SCAN_WALK_RE.search(full) and _SCAN_SEND_RE.search(full):
+        found.add(('MEDIUM', 'walks folders and sends data out'))
+    return found
+
+
+def _scan_raw(rel, raw):
+    """Hits for one script: [(rel, level, rule)]. A fingerprint the owner allowed loses its MEDIUM hits only."""
+    name = os.path.basename(rel)
+    found = _scan_text(name, raw.decode('utf-8', 'ignore'))
+    if _SCAN_NAME_RE.search(name):
+        found.add(('MEDIUM', 'file name looks like a hacking tool'))
+    if not found:
+        return []
+    if hashlib.sha256(raw).hexdigest() in _SCAN_ALLOWED:
+        found = {h for h in found if h[0] == 'HIGH'}
+    return [(rel, level, rule) for level, rule in sorted(found)]
+
+
+def _scan_result(hits):
+    level = 'OK'
+    if any(h[1] == 'HIGH' for h in hits):
+        level = 'HIGH'
+    elif hits:
+        level = 'MEDIUM'
+    return {'level': level, 'hits': hits, 'files': sorted({h[0] for h in hits})}
+
+
+def scan_upload(file_name, data):
+    """Check one uploaded script before it is saved."""
+    if len(data) > SCAN_MAX_BYTES:
+        return _scan_result([(file_name, 'MEDIUM', 'file too large to check')])
+    return _scan_result(_scan_raw(file_name, data))
+
+
+def scan_folder(folder):
+    """Check every script in a user's folder (sub folders too; links are not followed). Never raises; a failed check counts as MEDIUM."""
+    hits = []
+    count = 0
+    try:
+        for root, dirs, files in os.walk(folder):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+            for name in files:
+                path = os.path.join(root, name)
+                if not name.lower().endswith(SCAN_EXTS) or os.path.islink(path):
+                    continue
+                count += 1
+                rel = os.path.relpath(path, folder)
+                if count > SCAN_MAX_FILES:
+                    hits.append((rel, 'MEDIUM', 'too many script files to check'))
+                    return _scan_result(hits)
+                try:
+                    with open(path, 'rb') as handle:
+                        raw = handle.read(SCAN_MAX_BYTES + 1)
+                except OSError:
+                    hits.append((rel, 'MEDIUM', 'file could not be read for the check'))
+                    continue
+                if len(raw) > SCAN_MAX_BYTES:
+                    hits.append((rel, 'MEDIUM', 'file too large to check'))
+                    continue
+                hits.extend(_scan_raw(rel, raw))
+    except Exception:
+        logger.exception("Code check failed for %s", folder)
+        hits.append(('-', 'MEDIUM', 'the check could not finish'))
+    return _scan_result(hits)
+
+
+def _scan_remove(owner_id, rel):
+    """Delete one flagged file of a user's folder: a registered top-level file through the normal delete, otherwise the file itself."""
+    try:
+        if '/' not in rel and os.sep not in rel and _delete_user_file_core(owner_id, rel):
+            return True
+        folder = os.path.realpath(os.path.join(UPLOAD_BOTS_DIR, str(owner_id)))
+        path = os.path.join(folder, rel)
+        if os.path.isfile(path) and not os.path.islink(path) and os.path.realpath(path).startswith(folder + os.sep):
+            os.remove(path)
+            return True
+    except Exception:
+        logger.exception("Could not remove flagged file %s of %s", rel, owner_id)
+    return False
+
+
+def _scan_alert(owner_id, level, files, rules):
+    """Tell the owner and admins once (rule names and file names only, never the code)."""
+    key = (owner_id, level, files, rules)
+    if key in _SCAN_ALERTED:
+        return
+    _SCAN_ALERTED.add(key)
+    text = ("<b>Code check: " + ("BLOCKED" if level == 'HIGH' else "NOT STARTED") + "</b>\n"
+            f"Owner: <code>{owner_id}</code>\n"
+            f"Files: {html_escape(files)}\n"
+            f"Rules: {html_escape(rules)}\n"
+            + ("To allow this exact file, send /allowfile " + str(owner_id) + " FILE_NAME" if level == 'MEDIUM'
+               else "Staff account: nothing was removed, this is only a warning."))
+    for admin in set(admin_ids) | {OWNER_ID}:
+        try:
+            bot.send_message(admin, text, parse_mode='HTML')
+        except Exception as e:
+            logger.error(f"Code check: could not notify {admin}: {e}")
+
+
+def scan_enforce(owner_id, result, delete=False):
+    """Act on a scan result. HIGH bans the owner (staff are only warned) and, with delete set, removes the flagged
+    files. MEDIUM only alerts. Never raises."""
+    try:
+        if result['level'] == 'OK':
+            return
+        rules = ', '.join(sorted({h[2] for h in result['hits']}))[:300]
+        files = ', '.join(result['files'])[:300] or '-'
+        staff = owner_id in admin_ids or owner_id == OWNER_ID
+        logger.warning("Code check %s for owner %s: files=%s rules=%s", result['level'], owner_id, files, rules)
+        if result['level'] == 'HIGH' and not staff:
+            if delete:
+                for rel in result['files']:
+                    _scan_remove(owner_id, rel)
+            security_incident(owner_id, f"harmful code: {rules}")
+            return
+        _scan_alert(owner_id, result['level'], files, rules)
+    except Exception:
+        logger.exception("Code check action failed for %s", owner_id)
+
+
+def _gate_scan(owner_id):
+    """Start-time check of the whole folder. Returns a note for the member when nothing may start, else None."""
+    try:
+        result = scan_folder(get_user_folder(owner_id))
+    except Exception:
+        logger.exception("Code check could not run for %s", owner_id)
+        return ui_err('Not Started', 'The code check could not finish, so nothing was started.', foot='Try again later or contact an admin.')
+    if result['level'] == 'OK':
+        return None
+    scan_enforce(owner_id, result, delete=True)
+    return ui_err('Not Started', 'The code check stopped this hosting, so nothing was started.', foot='Contact an admin if you think this is a mistake.')
+
+
 def launch_gate(owner_id, file_name, file_type, actor_id, queue=True, admin_override=True):
     """Decide whether a hosted file may be started. Returns (allowed, note_html).
     A suspended user's files never start, whoever asks. With SANDBOX_MODE=strict nothing starts on a server
-    where no real isolation works. Everything else starts directly (no content scan, no approval step)."""
+    where no real isolation works. Everything else is re-checked for harmful code on every start (see the code check)."""
     if not sandbox_allows_start():
         return False, ui_err('Start Blocked', 'Is server par real sandbox isolation available nahi hai aur strict mode on hai, isliye koi script start nahi hogi.',
                              foot='Admin se baat karo.')
     if owner_id in suspended_users and owner_id not in admin_ids:
         return False, ui_err('Hosting Suspended', 'Hosting is suspended for this account, so nothing can be started.',
                              foot='Contact an admin if you think this is a mistake.')
+    note = _gate_scan(owner_id)
+    if note:
+        return False, note
     return True, ''
 
 
@@ -8029,6 +8268,10 @@ def _process_zip_file_impl(zip_path, user_id, user_folder, file_name_zip, messag
                     raise zipfile.BadZipFile(f"Zip contains a symbolic link: {member.filename}")
             zip_ref.extractall(extract_dir)
             logger.info(f"Extracted zip to {extract_dir}")
+        _zip_check = scan_folder(extract_dir)
+        if _zip_check['level'] == 'HIGH':
+            scan_enforce(user_id, _zip_check, delete=False)
+            raise zipfile.BadZipFile('This archive was refused by the safety check.')
 
         # A zip packed by the GitHub deploy carries a signed manifest (a manual zip cannot fake it; it is removed here).
         manifest = gh_take_manifest(extract_dir)
@@ -8891,8 +9134,7 @@ def _logic_send_welcome(message, actor=None):
             bot.send_message(OWNER_ID, owner_notification, parse_mode='HTML')
         except Exception as e:
             logger.error(f"⚠️ Failed to notify owner about new user {user_id}: {e}")
-        send_group_log('join', user_id=user_id, name=user_name, username=getattr(who, 'username', None),
-                       rows=[('📊', 'Total users', str(len(active_users)))])
+        send_group_log('join', user_id=user_id, name=user_name, username=getattr(who, 'username', None))
 
     file_limit = get_user_file_limit(user_id)
     current_files = get_user_file_count(user_id)
@@ -9495,6 +9737,120 @@ def list_bans_command(message):
     lines = [f"{uid} - {html_escape(str(reason or '-'))[:80]}" for uid, reason in rows[:50]]
     bot.send_message(message.chat.id, ui_ok('Banned Users', *lines, foot='Unban with /unban 123456789'), parse_mode='HTML')
 
+@bot.message_handler(commands=['scanrules'])
+def scanrules_command(message):
+    """Owner only: the harmful-code rules in short."""
+    if message.from_user.id != OWNER_ID:
+        return
+    lines = [f"{level}: {rule}" for rule, level, _ in _SCAN_RULES]
+    lines += ['MEDIUM: walks folders and sends data out', 'MEDIUM: file name looks like a hacking tool',
+              'MEDIUM: runs code built at run time']
+    bot.send_message(message.chat.id, ui_ok('Code Check Rules', *[html_escape(x) for x in lines],
+                                            foot='HIGH bans the owner and removes the file. MEDIUM only stops the start.'), parse_mode='HTML')
+
+
+@bot.message_handler(commands=['allowfile'])
+def allowfile_command(message):
+    """Owner only: /allowfile <user id> <file name>. Allows one exact MEDIUM file (by its content) to start."""
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or '').split(maxsplit=2)
+    if len(parts) < 3 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, ui_err('Allow File', 'Use: /allowfile 123456789 file_name.py'), parse_mode='HTML')
+        return
+    target, name = int(parts[1]), os.path.basename(parts[2].strip())
+    folder = os.path.realpath(os.path.join(UPLOAD_BOTS_DIR, str(target)))
+    path = os.path.realpath(os.path.join(folder, name))
+    if not path.startswith(folder + os.sep) or not os.path.isfile(path) or os.path.islink(path) \
+            or not name.lower().endswith(SCAN_EXTS):
+        bot.send_message(message.chat.id, ui_err('Allow File', 'That file was not found in this user storage.'), parse_mode='HTML')
+        return
+    with open(path, 'rb') as handle:
+        raw = handle.read(SCAN_MAX_BYTES + 1)
+    if len(raw) > SCAN_MAX_BYTES:
+        bot.send_message(message.chat.id, ui_err('Allow File', 'That file is too large to allow.'), parse_mode='HTML')
+        return
+    sha = hashlib.sha256(raw).hexdigest()
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            conn.execute('INSERT OR REPLACE INTO scan_allow (sha, owner_id, file_name, set_date) VALUES (?, ?, ?, ?)',
+                         (sha, target, name, datetime.now().strftime('%Y-%m-%d %H:%M:%S')))
+            conn.commit()
+        finally:
+            conn.close()
+    _SCAN_ALLOWED.add(sha)
+    bot.send_message(message.chat.id, ui_ok('File Allowed', f'{name} (user {target}) may start. This allow is for this exact content only.'), parse_mode='HTML')
+
+
+@bot.message_handler(commands=['banid'])
+def banid_command(message):
+    """Owner only: /banid <user id>. Same ban as the other ban tools; owner and admins cannot be banned."""
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or '').split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, ui_err('Ban', 'Use: /banid 123456789'), parse_mode='HTML')
+        return
+    target = int(parts[1])
+    err = _um_do_ban(target, 'Banned by the owner', OWNER_ID)
+    if err:
+        bot.send_message(message.chat.id, ui_err('Ban', f'User {target} was not banned: {err}.'), parse_mode='HTML')
+    else:
+        bot.send_message(message.chat.id, ui_ok('Banned', f'User {target} is banned and their bots are stopped.'), parse_mode='HTML')
+
+
+@bot.message_handler(commands=['purge'])
+def purge_command(message):
+    """Owner only: /purge <user id>. Stops the user's bots and deletes their folders and records. Owner and admins are refused."""
+    if message.from_user.id != OWNER_ID:
+        return
+    parts = (message.text or '').split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        bot.send_message(message.chat.id, ui_err('Purge', 'Use: /purge 123456789'), parse_mode='HTML')
+        return
+    target = int(parts[1])
+    if _um_protected(target):
+        bot.send_message(message.chat.id, ui_err('Purge', 'Owner and admins cannot be purged.'), parse_mode='HTML')
+        return
+    try:
+        _stop_user_scripts(target)
+    except Exception:
+        logger.exception("Purge: could not stop scripts of %s", target)
+    for key in [k for k in list(bot_scripts) if k.startswith(f"{target}_")]:
+        try:
+            info = bot_scripts.get(key)
+            if info:
+                kill_process_tree(info)
+            _forget_script(key)
+        except Exception:
+            logger.exception("Purge: could not stop %s", key)
+    removed = 0
+    for base, root in ((os.path.join(UPLOAD_BOTS_DIR, str(target)), UPLOAD_BOTS_DIR),
+                       (os.path.join(SANDBOX_DATA_DIR, str(target)), SANDBOX_DATA_DIR)):
+        real_root = os.path.realpath(root)
+        real = os.path.realpath(base)
+        if not os.path.islink(base) and real != real_root and real.startswith(real_root + os.sep) and os.path.isdir(real):
+            shutil.rmtree(real, ignore_errors=True)
+            removed += 1
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            conn.execute('DELETE FROM user_files WHERE user_id = ?', (target,))
+            conn.execute('DELETE FROM autostart WHERE owner_id = ?', (target,))
+            conn.execute('DELETE FROM scan_strikes WHERE user_id = ?', (target,))
+            conn.commit()
+        finally:
+            conn.close()
+    user_files.pop(target, None)
+    try:
+        autostart_clear(owner_id=target)
+    except Exception:
+        logger.exception("Purge: could not clear autostart of %s", target)
+    logger.warning("Purge by owner for user %s: storage folders removed=%s", target, removed)
+    bot.send_message(message.chat.id, ui_ok('Purged', f'User {target}: bots stopped, folders and records removed.'), parse_mode='HTML')
+
+
 @bot.message_handler(commands=['unban'])
 def unban_command(message):
     """Owner only: /unban <user id>."""
@@ -9551,8 +9907,8 @@ def _sanitize_upload_filename(raw_name, max_stem=32):
 
 # --- Document (File) Handler ---
 def _handle_direct_upload(message, user_id, chat_id, file_name, file_ext, data, wait_msg):
-    """Store the upload and start it. There is no content scan and no approval step; the basic safety checks
-    (file size, file count, safe archive extraction) are done before this and inside _deploy_upload."""
+    """Store the upload and start it. The harmful-code check runs before saving and again before every start; the basic
+    safety checks (file size, file count, safe archive extraction) are done before this and inside _deploy_upload."""
     file_type = file_ext[1:]
     ok, err = _deploy_upload(user_id, file_name, file_type, data, message)
     if ok:
@@ -13674,11 +14030,121 @@ def watchdog_loop():
         SHUTDOWN_EVENT.wait(1 if scheduled else WATCHDOG_INTERVAL)
     logger.info("Crash watchdog stopped.")
 
+# ---- run-time watch (v27, Linux) -------------------------------------------------------------
+# Every few seconds looks at the processes of each hosted script (and their children): a process whose folder or
+# open files are outside its own storage, or whose command line names the bot's data, is stopped, its owner banned
+# and the flagged file removed. Staff are never touched. Never raises; does nothing where /proc is not available.
+RUNTIME_WATCH_INTERVAL = 6
+_RUNTIME_STARTED = False
+
+
+def _rt_forbidden_roots():
+    code = os.path.realpath(os.path.abspath(__file__))
+    return [os.path.realpath(p) for p in (UPLOAD_BOTS_DIR, IROTECH_DIR, LOG_DIR, DATABASE_PATH, SANDBOX_DATA_DIR)] \
+        + [code, '/etc/shadow']
+
+
+def _rt_bad(path, forbidden, own):
+    real = os.path.realpath(path)
+    if any(real == o or real.startswith(o + os.sep) for o in own):
+        return False
+    return any(real == f or real.startswith(f.rstrip(os.sep) + os.sep) for f in forbidden)
+
+
+def runtime_watch_once():
+    forbidden = _rt_forbidden_roots()
+    for key, info in list(bot_scripts.items()):
+        try:
+            owner = info.get('script_owner_id')
+            proc = info.get('process')
+            if owner is None or owner in admin_ids or owner == OWNER_ID or proc is None or proc.poll() is not None:
+                continue
+            log_name = getattr(info.get('log_file'), 'name', None)
+            own = [os.path.realpath(os.path.join(UPLOAD_BOTS_DIR, str(owner))),
+                   os.path.realpath(os.path.join(SANDBOX_DATA_DIR, str(owner)))]
+            if isinstance(log_name, str):
+                own.append(os.path.realpath(log_name))
+            root = psutil.Process(proc.pid)
+            why = None
+            for p in [root] + root.children(recursive=True):
+                try:
+                    cmd = ' '.join(p.cmdline())
+                    if any(s in cmd for s in ('IROTECH', 'bot_data.db', '/etc/shadow')):
+                        why = 'command line reaches for hosting data'
+                        break
+                    cwd = p.cwd()
+                    if cwd and _rt_bad(cwd, forbidden, own):
+                        why = 'working folder outside its own storage'
+                        break
+                    for f in p.open_files():
+                        if _rt_bad(f.path, forbidden, own):
+                            why = 'opened a file outside its own storage'
+                            break
+                    if why:
+                        break
+                except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess):
+                    continue
+            if why:
+                _rt_enforce(owner, info.get('file_name'), key, why)
+        except psutil.NoSuchProcess:
+            continue
+        except Exception:
+            logger.debug("Run-time watch skipped %s", key, exc_info=True)
+
+
+def _rt_enforce(owner_id, file_name, key, why):
+    logger.warning("Run-time watch: owner %s (%s): %s", owner_id, key, why)
+    security_incident(owner_id, f"hosted script at run time: {why}")
+    if file_name:
+        _scan_remove(owner_id, file_name)
+
+
+def runtime_watch_loop():
+    while not SHUTDOWN_EVENT.is_set():
+        try:
+            runtime_watch_once()
+        except Exception:
+            logger.debug("Run-time watch pass failed", exc_info=True)
+        SHUTDOWN_EVENT.wait(RUNTIME_WATCH_INTERVAL)
+
+
+def start_runtime_watch():
+    global _RUNTIME_STARTED
+    if _RUNTIME_STARTED or not sys.platform.startswith('linux'):
+        return
+    _RUNTIME_STARTED = True
+    threading.Thread(target=runtime_watch_loop, name="run-time-watch", daemon=True).start()
+
+
+def harden_host_storage():
+    """Startup, best effort: the bot's own data readable by the bot only; saved allow-list loaded. Never raises."""
+    for path, mode in ((IROTECH_DIR, 0o700), (DATABASE_PATH, 0o600)):
+        try:
+            if os.path.exists(path):
+                os.chmod(path, mode)
+        except OSError:
+            pass
+    try:
+        with DB_LOCK:
+            conn = db_connect()
+            try:
+                for (sha,) in conn.execute('SELECT sha FROM scan_allow').fetchall():
+                    _SCAN_ALLOWED.add(sha)
+            finally:
+                conn.close()
+    except Exception:
+        logger.debug("Could not load the scan allow-list", exc_info=True)
+    logger.info("Protections: code check on, run-time watch %s, bot data restricted",
+                'on' if sys.platform.startswith('linux') else 'off (not Linux)')
+
+
 def start_watchdog():
     global WATCHDOG_STARTED
     if WATCHDOG_STARTED: return
     WATCHDOG_STARTED = True
     threading.Thread(target=watchdog_loop, name="script-watchdog", daemon=True).start()
+    harden_host_storage()
+    start_runtime_watch()
 
 # --- Scheduled restart (separate from the crash watchdog above) ---
 def set_scheduled_restart_optout(script_key, opt_out, actor_id):
