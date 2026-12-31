@@ -1,5 +1,22 @@
 # Hosting-bot-
 
+## v27: hardened hosting (code check, run-time watch, owner tools)
+
+- Code check: every .py, .js, .mjs, .cjs and .sh file (inside zips and GitHub deploys too) is read, never run, before it is saved and again before every start (manual start, auto-restart, scheduled restart, restore on boot, Run All).
+- HIGH (for example another user's hosting folders, system secrets, whole-disk walks, remote shell, mining, root escalation, disk wipe, saved passwords or wallets): the upload is refused. For a normal user the flagged files are removed, the user is banned through the usual ban and a security alert goes to the owner and admins. Owner and admins are never banned; they get a warning only.
+- MEDIUM (for example hidden or run-time-built code, download-and-run, kill-all, hacking-tool file names, folder walk plus sending data): nothing starts. The owner and admins are alerted. The owner can allow one exact file with `/allowfile <user id> <file name>`; the allow is tied to that file's content, and HIGH is never allowed.
+- Run-time watch (Linux, every 6 seconds): a hosted script or one of its child processes that reaches for another user's storage, the bot's data or /etc/shadow is stopped, its owner banned and the file removed. Owner and admins are not touched.
+- Hosted scripts get only a short list of harmless environment variables (no bot tokens, keys, passwords or owner settings).
+- Bot data folder set to owner-only access on start where the system allows it.
+- New owner commands: `/scanrules` (what is checked), `/allowfile`, `/banid <user id>` (same ban as the other tools, refuses owner and admins), `/purge <user id>` (stops the user's bots and deletes their folders and records, with path safety checks). `/bans` and `/unban` are unchanged.
+- Limits: static checks can be bypassed by determined obfuscation. Real isolation needs a container or a separate system user per hosted script.
+
+## v26: premium group log, referral lock off
+
+- The referral lock for new users is OFF (`REFERRAL_LOCK_COUNT = 0`). Nobody has to bring referrals before hosting. Referral links and rewards still work.
+- Group log cards have a new look: banner, colour dot line, event badge (NEW USER, FILE HOSTED, BOT STARTED, BOT STOPPED, SECURITY ALERT, BAN, UNBAN), a quote block with the fields, a running "Users on bot" count, the time in IST, and a footer with the version.
+- Security and ban cards get the user's first name when Telegram can give it (asked once, then remembered, in the log thread only).
+
 ## v25: group log
 
 - Events are posted as a premium card to the log group (default `@U_BOTS_Chats`).
