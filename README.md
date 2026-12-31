@@ -1,5 +1,14 @@
 # Hosting-bot-
 
+## v28: fixes to v27 (false blocks)
+
+- MEDIUM no longer stops a start. It only alerts the owner and admins (the bot still starts). Set `STRICT_SCAN = True` in the code to make MEDIUM block again.
+- HIGH is still the only level that blocks and bans. Weak single signals (a file name with "hack", `eval` of text, a plain folder listing with sending) score nothing now. Walking the whole disk and sending files out is HIGH.
+- The check never stops a start on an internal error (it logs and lets the start go on).
+- Run-time watch: only real paths count (no free-text matches), and a flagged process tree is stopped before the ban.
+- Hosted scripts also get `LD_LIBRARY_PATH`, `SSL_CERT_DIR`, `PIP_TRUSTED_HOST` and `PIP_CONFIG_FILE` when set.
+- Not run live: checked by compile and by a static test set only.
+
 ## v27: hardened hosting (code check, run-time watch, owner tools)
 
 - Code check: every .py, .js, .mjs, .cjs and .sh file (inside zips and GitHub deploys too) is read, never run, before it is saved and again before every start (manual start, auto-restart, scheduled restart, restore on boot, Run All).
