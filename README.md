@@ -1,5 +1,20 @@
 # Hosting-bot-
 
+## v30: freeze fix (bot stops replying but the process stays up)
+
+- Most likely cause: the Telegram side stalls while the process and the health page keep running. Handler threads or the polling thread wait on a slow Telegram call, and the rate-limit retry could wait for minutes. Updates then queue up with no error. A restart clears it. (Not confirmed from logs; the watchdog below will show the real stack next time.)
+- Telegram calls that send a "you are banned" notice no longer run in the polling thread. They run in a short side thread.
+- A Telegram rate-limit wait is capped at about 60 seconds per call (it used to be unbounded).
+- The log queue drops the oldest card when full instead of blocking the caller.
+- The `ncat` scan rule and the token-mask pattern are bounded (no quadratic scan on long lines or long digit runs).
+- Polling restarts clear the stop flag first, so a restart after a stop request is not skipped.
+- Watchdog thread: checks every 15 s. Every 60 s it asks Telegram for `get_me`. It counts as stuck when no update batch has come in for 180 s, or when all 20 handler threads have been busy for over 120 s. When stuck it writes all thread stacks to the bot log, sends the owner one private alert, and asks polling to restart. If it is still stuck about 120 s later and Telegram answers, the process exits with code 1 so Railway starts it again. If Telegram itself cannot be reached, it does not exit (it only notes that once).
+- `/health` returns HTTP 503 with `status: stuck` while the Telegram side is stuck. The Railway pinger only logs; it does not kill anything.
+- Owner-only `/threads` command (private chat): shows the status, last answer age and the thread groups.
+- Checked and left as they are: no bare `except:` clauses, no unreachable code, and the start-up wrapper for the resume routine is intended (it only adds a lock).
+- Version shown as `v30`.
+- Not run live: checked by compile, the old scanner and gate test sets, and a standalone freeze test set (watchdog decisions and recovery on a fake clock, the log queue, the rate-limit cap, the ban notice, regex timing on 200 KB input).
+
 ## v29: private chats only
 
 - The bot works only in private chats. Updates from groups, supergroups and channels are dropped before any handler runs: no replies, no "not allowed" notes, no ban or security action, no new-user registration and no file download can start from a group. Inline queries are ignored.
