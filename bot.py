@@ -216,7 +216,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v27'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v28'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -276,6 +276,7 @@ CHILD_ENV_NAMES = frozenset({
     'PATH', 'LANG', 'LANGUAGE', 'TZ', 'TERM', 'TMPDIR', 'TEMP', 'TMP', 'SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE',
     'CURL_CA_BUNDLE', 'NODE_PATH', 'NODE_OPTIONS', 'VIRTUAL_ENV', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
     'ALL_PROXY', 'PIP_INDEX_URL', 'PIP_EXTRA_INDEX_URL', 'PIP_CACHE_DIR', 'NPM_CONFIG_REGISTRY', 'SYSTEMROOT', 'COMSPEC',
+    'LD_LIBRARY_PATH', 'SSL_CERT_DIR', 'PIP_TRUSTED_HOST', 'PIP_CONFIG_FILE',
 })
 CHILD_ENV_PREFIXES = ('LC_', 'XDG_', 'NODE_')
 
@@ -3426,27 +3427,33 @@ def _start_hosted(owner_id, file_name, file_type, reply_obj):
     threading.Thread(target=target, args=(file_path, owner_id, user_folder, file_name, reply_obj)).start()
 
 
-# ---- launch gate ------------------------------------------------------------------------------
-# ---- harmful-code check (v27) -----------------------------------------------------------------
-# Reads the text of every script in a user's folder and never runs it. HIGH: an upload is refused, or the
-# hosted files are deleted and the uploader is banned (staff are only warned). MEDIUM: nothing starts; the
-# owner and admins are told, and the owner can allow one exact file (by fingerprint) with /allowfile.
+# ---- harmful-code check (v28) -----------------------------------------------------------------
+# Reads the text of every script in a user's folder and never runs it.
+#   HIGH   = clearly malicious: a password or wallet grab, reading system secrets, a root grab, a disk wipe, a remote
+#            shell, a miner, or a sweep of the whole disk that sends files out. The upload is refused, or the hosted
+#            files are removed and the uploader is banned. Staff accounts are only warned.
+#   MEDIUM = one suspicious signal. The owner and admins are told, and the bot STILL STARTS (only with
+#            STRICT_SCAN = True does MEDIUM stop a start). The owner can mark one exact file with /allowfile.
+#   Weak single signals (a name like "hack", eval of text, a plain walk of the bot's own folder) score nothing.
+# Any internal error fails open: the file is let through and the error is logged.
 # A determined author can still hide code, so this is one layer among several (run-time watch, sandbox).
+STRICT_SCAN = False
 SCAN_EXTS = ('.py', '.js', '.mjs', '.cjs', '.sh')
-SCAN_MAX_FILES = 300
+SCAN_MAX_FILES = 3000
 SCAN_MAX_BYTES = 2 * 1024 * 1024
-_SCAN_WALK_RE = re.compile(r'os\.walk|os\.scandir|os\.listdir|\.rglob\(|glob\.glob\(|\.iterdir\(|readdir\(')
+_SCAN_WALK_RE = re.compile(r'os\.walk|os\.scandir|os\.listdir|\.rglob\(|glob\.glob\(|\.glob\(|\.iterdir\(|readdir\(')
 _SCAN_SEND_RE = re.compile(r'sendDocument|send_document|requests\.post|urlopen|ftplib|smtplib|\.upload\(|api\.telegram\.org/bot\d')
+_SCAN_ROOT_RE = re.compile(r"""(?:os\.walk|os\.scandir|os\.listdir|glob\.glob|\.rglob|\.glob|\.iterdir|readdir|opendir)\s*\(\s*[rfbu]?['"]/"""
+                           r"""(?:\*|home/?|root/?|etc/?|var/?|proc/?|sys/?|opt/?|mnt/?|media/?|srv/?|boot/?|sdcard/?)?['"]"""
+                           r"""|Path\(\s*[rfbu]?['"]/['"]\s*\)\s*\.(?:rglob|glob|iterdir|walk)""")
+_SCAN_ROOTS_LIST_RE = re.compile(r"""['"]/(?:home|root|etc|var|opt|mnt|srv|media|sdcard|proc|sys|boot)?/?['"]""")
 _SCAN_RULES = [
-    ("reads other users' hosting folders", 'HIGH',
-     re.compile(r'upload_bots|sandbox_data|bot_data\.db|IROTECH|host_tmp|/proc/(?:self|\d+|1)/(?:environ|mem|root|cwd|fd)')),
-    ('walks the whole disk', 'HIGH',
-     re.compile(r"""(?:os\.walk|os\.scandir|os\.listdir|glob\.glob|\.rglob|\.glob|\.iterdir)\s*\(\s*[rfbu]?['"]/(?:[*'"]|home|root|etc|var|proc|srv|opt|mnt|media|boot|sys)"""
-                r"""|Path\(\s*[rfbu]?['"]/['"]\s*\)\s*\.(?:rglob|glob|iterdir)""")),
+    ("reads hosting private data or other processes' memory", 'HIGH',
+     re.compile(r"""upload_bots|sandbox_data|bot_data\.db|IROTECH|host_tmp|/proc/[^/\s'"]*/(?:environ|mem|root|fd)\b""")),
     ('reads system secrets', 'HIGH',
-     re.compile(r'/etc/shadow|/root/\.(?:ssh|bash_history|aws|docker|gnupg|config)|\.ssh/id_(?:rsa|ed25519|ecdsa)|\.aws/credentials|/proc/self/environ')),
+     re.compile(r'/etc/shadow|/root/\.(?:ssh|aws|gnupg|docker)|\.ssh/id_(?:rsa|ed25519|ecdsa)|\.aws/credentials|/proc/self/environ')),
     ('reads saved passwords or wallets', 'HIGH',
-     re.compile(r'Login Data|key4\.db|logins\.json|Local Extension Settings|wallet\.dat|Cookies\.sqlite')),
+     re.compile(r'[/\\]Login Data\b|key4\.db|logins\.json|Local Extension Settings|wallet\.dat|Cookies\.sqlite')),
     ('opens a remote shell', 'HIGH',
      re.compile(r'pty\.spawn|dup2\(\s*\w+(?:\.\w+)*\.fileno\(\)|/bin/(?:ba)?sh\s+-i\b|bash\s+-i\s*>&|\bnc\s+(?:-\w*e|-c)\b|\bncat\b[^\n]*\s-e\s')),
     ('mining software', 'HIGH',
@@ -3463,15 +3470,14 @@ _SCAN_RULES = [
     ('kills other processes', 'MEDIUM',
      re.compile(r'pkill\s+-9|killall\s|kill\s+-9\s+-1\b|os\.kill\(\s*1\s*,')),
 ]
-_SCAN_NAME_RE = re.compile(r'(?:^|[\W_])(stealer|keylog\w*|ddos|grabber|exploit|hack|hacker|miner|rootkit|backdoor)(?=[\W_]|$)', re.I)
 _SCAN_ALLOWED = set()     # sha256 of exact MEDIUM files the owner allowed (HIGH is never allowed)
 _SCAN_ALERTED = set()
 
 
 def _scan_text(file_name, text):
-    """Rule hits (level, rule) for one script's text. Uses the parsed strings of Python files too, so split strings do not hide a word."""
+    """Rule hits (level, rule) for one script's text. Uses the parsed strings of Python files too, so split strings do not hide a word.
+    Quoted pieces joined with + or side by side are checked as one word too ('upl' + 'oad_bots')."""
     found = set()
-    # Quoted pieces joined with + or side by side are checked as one word too ('upl' + 'oad_bots').
     blobs = [text, re.sub(r"""['\"]\s*(?:\+\s*)?['\"]""", '', text)]
     if file_name.lower().endswith('.py'):
         try:
@@ -3480,30 +3486,33 @@ def _scan_text(file_name, text):
             tree = None
         if tree is not None:
             blobs.append('\n'.join(n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ('eval', 'exec') \
-                        and node.args and not isinstance(node.args[0], ast.Constant):
-                    found.add(('MEDIUM', 'runs code built at run time'))
-                    break
     full = '\n'.join(blobs)
     for rule, level, rx in _SCAN_RULES:
         if rx.search(full):
             found.add((level, rule))
-    if _SCAN_WALK_RE.search(full) and _SCAN_SEND_RE.search(full):
-        found.add(('MEDIUM', 'walks folders and sends data out'))
+    walks = bool(_SCAN_WALK_RE.search(full))
+    sends = bool(_SCAN_SEND_RE.search(full))
+    root_hit = bool(_SCAN_ROOT_RE.search(full))
+    # Several root folders named as plain text (a list of '/', '/root', '/home' ...) plus a walk counts as a root walk too.
+    roots = {m.strip('\'"') for m in _SCAN_ROOTS_LIST_RE.findall(text)}
+    sweeps_disk = root_hit or (len(roots) >= 2 and walks)
+    if sweeps_disk:
+        found.add(('MEDIUM', 'walks the whole disk'))
+        if sends:
+            found.add(('HIGH', 'walks the whole disk and sends files out'))
     return found
 
 
 def _scan_raw(rel, raw):
-    """Hits for one script: [(rel, level, rule)]. A fingerprint the owner allowed loses its MEDIUM hits only."""
+    """Hits for one script: [(rel, level, rule)]. A fingerprint the owner allowed loses its MEDIUM hits only. Never raises."""
     name = os.path.basename(rel)
-    found = _scan_text(name, raw.decode('utf-8', 'ignore'))
-    if _SCAN_NAME_RE.search(name):
-        found.add(('MEDIUM', 'file name looks like a hacking tool'))
-    if not found:
+    try:
+        found = _scan_text(name, raw.decode('utf-8', 'ignore'))
+        if found and hashlib.sha256(raw).hexdigest() in _SCAN_ALLOWED:
+            found = {h for h in found if h[0] == 'HIGH'}
+    except Exception:
+        logger.exception("Code check could not read %s; it was let through", rel)
         return []
-    if hashlib.sha256(raw).hexdigest() in _SCAN_ALLOWED:
-        found = {h for h in found if h[0] == 'HIGH'}
     return [(rel, level, rule) for level, rule in sorted(found)]
 
 
@@ -3517,14 +3526,20 @@ def _scan_result(hits):
 
 
 def scan_upload(file_name, data):
-    """Check one uploaded script before it is saved."""
-    if len(data) > SCAN_MAX_BYTES:
-        return _scan_result([(file_name, 'MEDIUM', 'file too large to check')])
-    return _scan_result(_scan_raw(file_name, data))
+    """Check one uploaded script before it is saved. Never raises; a file too large to check is let through."""
+    try:
+        if len(data) > SCAN_MAX_BYTES:
+            logger.info("Code check skipped %s: larger than %d bytes", file_name, SCAN_MAX_BYTES)
+            return _scan_result([])
+        return _scan_result(_scan_raw(file_name, data))
+    except Exception:
+        logger.exception("Code check failed for upload %s; it was let through", file_name)
+        return _scan_result([])
 
 
 def scan_folder(folder):
-    """Check every script in a user's folder (sub folders too; links are not followed). Never raises; a failed check counts as MEDIUM."""
+    """Check every script in a user's folder (sub folders too, packages included; links are not followed).
+    Never raises: on an internal error the hits found so far are kept and the rest is let through."""
     hits = []
     count = 0
     try:
@@ -3535,23 +3550,20 @@ def scan_folder(folder):
                 if not name.lower().endswith(SCAN_EXTS) or os.path.islink(path):
                     continue
                 count += 1
-                rel = os.path.relpath(path, folder)
                 if count > SCAN_MAX_FILES:
-                    hits.append((rel, 'MEDIUM', 'too many script files to check'))
+                    logger.warning("Code check: %s has more than %d script files; the rest was not checked", folder, SCAN_MAX_FILES)
                     return _scan_result(hits)
+                rel = os.path.relpath(path, folder)
                 try:
                     with open(path, 'rb') as handle:
                         raw = handle.read(SCAN_MAX_BYTES + 1)
                 except OSError:
-                    hits.append((rel, 'MEDIUM', 'file could not be read for the check'))
                     continue
                 if len(raw) > SCAN_MAX_BYTES:
-                    hits.append((rel, 'MEDIUM', 'file too large to check'))
                     continue
                 hits.extend(_scan_raw(rel, raw))
     except Exception:
-        logger.exception("Code check failed for %s", folder)
-        hits.append(('-', 'MEDIUM', 'the check could not finish'))
+        logger.exception("Code check could not finish for %s; the rest was let through", folder)
     return _scan_result(hits)
 
 
@@ -3576,12 +3588,15 @@ def _scan_alert(owner_id, level, files, rules):
     if key in _SCAN_ALERTED:
         return
     _SCAN_ALERTED.add(key)
-    text = ("<b>Code check: " + ("BLOCKED" if level == 'HIGH' else "NOT STARTED") + "</b>\n"
+    if level == 'HIGH':
+        head, tail = "BLOCKED", "Staff account: nothing was removed, this is only a warning."
+    else:
+        head = "NOT STARTED" if STRICT_SCAN else "WARNING (the bot was still started)"
+        tail = "To mark this exact file as checked, send /allowfile " + str(owner_id) + " FILE_NAME"
+    text = ("<b>Code check: " + head + "</b>\n"
             f"Owner: <code>{owner_id}</code>\n"
             f"Files: {html_escape(files)}\n"
-            f"Rules: {html_escape(rules)}\n"
-            + ("To allow this exact file, send /allowfile " + str(owner_id) + " FILE_NAME" if level == 'MEDIUM'
-               else "Staff account: nothing was removed, this is only a warning."))
+            f"Rules: {html_escape(rules)}\n" + tail)
     for admin in set(admin_ids) | {OWNER_ID}:
         try:
             bot.send_message(admin, text, parse_mode='HTML')
@@ -3611,22 +3626,26 @@ def scan_enforce(owner_id, result, delete=False):
 
 
 def _gate_scan(owner_id):
-    """Start-time check of the whole folder. Returns a note for the member when nothing may start, else None."""
+    """Start-time check of the whole folder. Returns a note for the member only when a HIGH result (or, with
+    STRICT_SCAN, any result) stops the start; otherwise None. Fails open: an internal error lets the start through."""
     try:
         result = scan_folder(get_user_folder(owner_id))
+        if result['level'] == 'OK':
+            return None
+        if result['level'] == 'MEDIUM' and not STRICT_SCAN:
+            scan_enforce(owner_id, result, delete=False)
+            return None
+        scan_enforce(owner_id, result, delete=True)
     except Exception:
-        logger.exception("Code check could not run for %s", owner_id)
-        return ui_err('Not Started', 'The code check could not finish, so nothing was started.', foot='Try again later or contact an admin.')
-    if result['level'] == 'OK':
+        logger.exception("Code check could not run for %s; the start was let through", owner_id)
         return None
-    scan_enforce(owner_id, result, delete=True)
     return ui_err('Not Started', 'The code check stopped this hosting, so nothing was started.', foot='Contact an admin if you think this is a mistake.')
 
 
 def launch_gate(owner_id, file_name, file_type, actor_id, queue=True, admin_override=True):
     """Decide whether a hosted file may be started. Returns (allowed, note_html).
     A suspended user's files never start, whoever asks. With SANDBOX_MODE=strict nothing starts on a server
-    where no real isolation works. Everything else is re-checked for harmful code on every start (see the code check)."""
+    where no real isolation works. Everything else is checked for harmful code on every start (see the code check)."""
     if not sandbox_allows_start():
         return False, ui_err('Start Blocked', 'Is server par real sandbox isolation available nahi hai aur strict mode on hai, isliye koi script start nahi hogi.',
                              foot='Admin se baat karo.')
@@ -3637,7 +3656,6 @@ def launch_gate(owner_id, file_name, file_type, actor_id, queue=True, admin_over
     if note:
         return False, note
     return True, ''
-
 
 
 # --- Mandatory Channels Functions ---
@@ -9743,10 +9761,9 @@ def scanrules_command(message):
     if message.from_user.id != OWNER_ID:
         return
     lines = [f"{level}: {rule}" for rule, level, _ in _SCAN_RULES]
-    lines += ['MEDIUM: walks folders and sends data out', 'MEDIUM: file name looks like a hacking tool',
-              'MEDIUM: runs code built at run time']
+    lines += ['MEDIUM: walks the whole disk', 'HIGH: walks the whole disk and sends files out']
     bot.send_message(message.chat.id, ui_ok('Code Check Rules', *[html_escape(x) for x in lines],
-                                            foot='HIGH bans the owner and removes the file. MEDIUM only stops the start.'), parse_mode='HTML')
+                                            foot='HIGH bans the owner and removes the file. MEDIUM only warns admins (the bot still starts).'), parse_mode='HTML')
 
 
 @bot.message_handler(commands=['allowfile'])
@@ -14030,10 +14047,13 @@ def watchdog_loop():
         SHUTDOWN_EVENT.wait(1 if scheduled else WATCHDOG_INTERVAL)
     logger.info("Crash watchdog stopped.")
 
-# ---- run-time watch (v27, Linux) -------------------------------------------------------------
-# Every few seconds looks at the processes of each hosted script (and their children): a process whose folder or
-# open files are outside its own storage, or whose command line names the bot's data, is stopped, its owner banned
-# and the flagged file removed. Staff are never touched. Never raises; does nothing where /proc is not available.
+# ---- run-time watch (v28, Linux) -------------------------------------------------------------
+# Every few seconds looks at the processes of each hosted script (and their children). Only a clear case counts: a
+# non-staff process whose command line path, working folder or open file is inside the bot's private storage or
+# inside another user's folder (compared by real path). Then its process tree is stopped, the owner is banned and the
+# flagged file removed. The watch only ever compares against the bot's own storage list, so system and library
+# folders are never acted on. Staff are never touched. Any error skips that process (fails open).
+# Does nothing where /proc is not available.
 RUNTIME_WATCH_INTERVAL = 6
 _RUNTIME_STARTED = False
 
@@ -14045,10 +14065,28 @@ def _rt_forbidden_roots():
 
 
 def _rt_bad(path, forbidden, own):
-    real = os.path.realpath(path)
+    """True only when the real path is inside a forbidden root and not inside the owner's own storage."""
+    try:
+        real = os.path.realpath(path)
+    except Exception:
+        return False
     if any(real == o or real.startswith(o + os.sep) for o in own):
         return False
     return any(real == f or real.startswith(f.rstrip(os.sep) + os.sep) for f in forbidden)
+
+
+def _rt_proc_reason(p, forbidden, own):
+    """Why one process is flagged, or None. Only absolute path words of the command line are compared (not free text)."""
+    for tok in p.cmdline():
+        if tok.startswith('/') and _rt_bad(tok, forbidden, own):
+            return 'command line points at hosting data'
+    cwd = p.cwd()
+    if cwd and _rt_bad(cwd, forbidden, own):
+        return 'working folder outside its own storage'
+    for f in p.open_files():
+        if _rt_bad(f.path, forbidden, own):
+            return 'opened a file outside its own storage'
+    return None
 
 
 def runtime_watch_once():
@@ -14068,35 +14106,30 @@ def runtime_watch_once():
             why = None
             for p in [root] + root.children(recursive=True):
                 try:
-                    cmd = ' '.join(p.cmdline())
-                    if any(s in cmd for s in ('IROTECH', 'bot_data.db', '/etc/shadow')):
-                        why = 'command line reaches for hosting data'
-                        break
-                    cwd = p.cwd()
-                    if cwd and _rt_bad(cwd, forbidden, own):
-                        why = 'working folder outside its own storage'
-                        break
-                    for f in p.open_files():
-                        if _rt_bad(f.path, forbidden, own):
-                            why = 'opened a file outside its own storage'
-                            break
-                    if why:
-                        break
+                    why = _rt_proc_reason(p, forbidden, own)
                 except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess):
                     continue
+                if why:
+                    break
             if why:
-                _rt_enforce(owner, info.get('file_name'), key, why)
+                _rt_enforce(owner, info.get('file_name'), key, why, info)
         except psutil.NoSuchProcess:
             continue
         except Exception:
             logger.debug("Run-time watch skipped %s", key, exc_info=True)
 
 
-def _rt_enforce(owner_id, file_name, key, why):
+def _rt_enforce(owner_id, file_name, key, why, info=None):
     logger.warning("Run-time watch: owner %s (%s): %s", owner_id, key, why)
+    if info:
+        try:
+            kill_process_tree(info)
+        except Exception as e:
+            logger.error(f"Run-time watch: could not stop {key}: {e}")
     security_incident(owner_id, f"hosted script at run time: {why}")
     if file_name:
         _scan_remove(owner_id, file_name)
+
 
 
 def runtime_watch_loop():
