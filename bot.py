@@ -216,7 +216,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v28'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v29'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 user_subscriptions = {}
@@ -2619,6 +2619,52 @@ def ui_anim(chat_id, title, label='', **kwargs):
     return ProgressMessage(chat_id, title, label, **kwargs).start()
 
 
+# ---- v29: private-only inbound gate ---------------------------------------------------------------------------------
+# The bot answers ONLY in private chats. Updates from groups, supergroups and channels are dropped before any handler
+# runs: no reply, no "not allowed" note, no ban or security action, no new-user registration and no file download can
+# start from a group. Log cards still go OUT to LOG_GROUP_CHAT through send_group_log (plain send_message), which this
+# gate does not touch. A chat type that cannot be read is allowed through (fail-open); only a known non-private type is dropped.
+_INBOUND = threading.local()            # chat type of the update the current handler thread is serving
+_CHAT_UPDATE_ATTRS = ('message', 'edited_message', 'channel_post', 'edited_channel_post', 'my_chat_member',
+                      'chat_member', 'chat_join_request', 'callback_query')
+
+
+def _chat_type_of(obj):
+    """'private', 'group', 'supergroup', 'channel' ... for a message, an edited message, a membership update or a
+    callback query (its button's message). None when it cannot be read."""
+    if obj is None:
+        return None
+    chat = getattr(obj, 'chat', None)
+    if chat is None:
+        chat = getattr(getattr(obj, 'message', None), 'chat', None)   # callback query: chat of the button's message
+    kind = getattr(chat, 'type', None)
+    return kind if isinstance(kind, str) and kind else None
+
+
+def _is_non_private(obj):
+    kind = _chat_type_of(obj)
+    return kind is not None and kind != 'private'
+
+
+def _group_update(update):
+    """True when a whole update must be dropped: it comes from a group/supergroup/channel, or it is an inline query
+    (the bot has no inline mode, so those are ignored everywhere)."""
+    if getattr(update, 'inline_query', None) is not None or getattr(update, 'chosen_inline_result', None) is not None:
+        return True
+    for attr in _CHAT_UPDATE_ATTRS:
+        obj = getattr(update, attr, None)
+        if obj is not None:
+            return _is_non_private(obj)
+    return False
+
+
+def _no_group_download():
+    """Downloads are for private chats only: refuse when the current handler was started by a non-private update."""
+    kind = getattr(_INBOUND, 'chat_type', None)
+    if kind is not None and kind != 'private':
+        raise PermissionError("file download is only served in private chats")
+
+
 class SafeTeleBot(telebot.TeleBot):
     """TeleBot whose common calls survive the usual harmless Telegram errors:
     rate limits (429) are waited out, 'message is not modified' is ignored, broken
@@ -2796,7 +2842,12 @@ class SafeTeleBot(telebot.TeleBot):
             message, _nav_wrap_next_step(callback, getattr(_ACTOR, 'uid', None)), *args, **kwargs)
 
     def process_new_updates(self, updates):
-        """An update that was already handled (same update_id) is dropped."""
+        """Updates from groups, supergroups and channels are dropped first (v29: the bot works in private chats only).
+        An update that was already handled (same update_id) is dropped."""
+        inbound = [u for u in updates if not _group_update(u)]
+        if len(inbound) != len(updates):
+            logger.debug("Dropped %s update(s) from group or channel chats", len(updates) - len(inbound))
+        updates = inbound
         fresh = [u for u in updates if not _update_already_seen(getattr(u, 'update_id', None))]
         if len(fresh) != len(updates):
             logger.info("Dropped %s re-delivered update(s)", len(updates) - len(fresh))
@@ -2804,6 +2855,31 @@ class SafeTeleBot(telebot.TeleBot):
         if len(allowed) != len(fresh):
             logger.info("Dropped %s update(s) from banned users", len(fresh) - len(allowed))
         return super().process_new_updates(allowed)
+
+    # Defence in depth (v29): even if an update reaches the dispatcher another way, no handler runs for a group chat
+    # and the chat-type check is repeated per message object.
+    def _run_middlewares_and_handler(self, message, handlers, middlewares, update_type):
+        if _is_non_private(message):
+            return None
+        _INBOUND.chat_type = _chat_type_of(message)
+        try:
+            return super()._run_middlewares_and_handler(message, handlers, middlewares, update_type)
+        finally:
+            _INBOUND.chat_type = None
+
+    def _notify_next_handlers(self, new_messages):
+        return super()._notify_next_handlers([m for m in new_messages if not _is_non_private(m)])
+
+    def _notify_reply_handlers(self, new_messages):
+        return super()._notify_reply_handlers([m for m in new_messages if not _is_non_private(m)])
+
+    def get_file(self, file_id):
+        _no_group_download()
+        return super().get_file(file_id)
+
+    def download_file(self, file_path):
+        _no_group_download()
+        return super().download_file(file_path)
 
     def send_document(self, *args, **kwargs):
         args, kwargs = self._nav_args(args, kwargs)
@@ -5138,6 +5214,7 @@ def _say_via(pm, chat_id, text, markup=None):
     """Final text of an operation: replaces the animated status when there is one, otherwise a normal message."""
     if isinstance(pm, ProgressMessage) and pm.enabled and not pm._done:
         return pm.finish(text, reply_markup=markup)
+    _RUN_PM.replied = True          # v29: see _run_reply
     return bot.send_message(chat_id, text, parse_mode='HTML', reply_markup=markup)
 
 
@@ -8739,6 +8816,7 @@ def _run_reply(message, text):
     if isinstance(pm, ProgressMessage) and pm.enabled and not pm._done and pm.message_id is not None:
         pm.finish(text)
         return
+    _RUN_PM.replied = True          # v29: a result card went out, so the start must not add a generic failure card
     bot.reply_to(message, text, parse_mode='HTML')
 
 
@@ -8758,16 +8836,47 @@ def _run_start_status(kind, file_name, message, attempt):
     return _msg_anim(message, f'Starting {kind} Script', UIRaw(f"📄 <code>{html_escape(file_name)}</code>\nChecking the script and starting it..."), only_if_free=True)
 
 
+def _notify_start_failure(kind, file_name, owner_id, reason):
+    """v29: a short reason for a failed start goes only to the owner and admins, in their private chats."""
+    text = (f"⚠️ <b>{html_escape(kind)} start failed</b>\n"
+            f"File: <code>{html_escape(str(file_name)[:120])}</code>\n"
+            f"Owner: <code>{html_escape(str(owner_id))}</code>\n"
+            f"Reason: <code>{html_escape(redact_secrets(reason)[:200])}</code>")
+    for admin in set(admin_ids) | {OWNER_ID}:
+        try:
+            bot.send_message(admin, text, parse_mode='HTML')
+        except Exception:
+            logger.debug("Could not send the start-failure reason to an admin", exc_info=True)
+
+
 def _run_with_status(kind, impl, script_path, script_owner_id, user_folder, file_name, message_obj_for_reply, attempt):
     pm = _run_start_status(kind, file_name, message_obj_for_reply, attempt)
     previous = getattr(_RUN_PM, 'pm', None)
+    previous_replied = getattr(_RUN_PM, 'replied', False)
     _RUN_PM.pm = pm
+    _RUN_PM.replied = False
     try:
         return impl(script_path, script_owner_id, user_folder, file_name, message_obj_for_reply, attempt)
+    except Exception as exc:
+        # v29: the real exception type and message go to the bot log (and the owner/admins privately); the user still
+        # gets the same short card as before. The exception is re-raised, so the start behaves as before.
+        reason = f"{type(exc).__name__}: {redact_secrets(exc)}"
+        logger.error("%s start of %s failed: %s", kind, file_name, reason[:300], exc_info=True)
+        _notify_start_failure(kind, file_name, script_owner_id, reason)
+        raise
     finally:
+        replied = getattr(_RUN_PM, 'replied', False)
         _RUN_PM.pm = previous
+        _RUN_PM.replied = previous_replied
         if pm is not None and not pm._done:
-            pm.fail()
+            if replied:
+                # a result card was already sent as a plain reply: just stop the status, no second card
+                pm._done = True
+                pm._halt()
+            else:
+                logger.warning("%s start of %s ended without a result card", kind, file_name)
+                _notify_start_failure(kind, file_name, script_owner_id, 'ended without a result card')
+                pm.fail()
 
 
 def _run_status_end(text):
