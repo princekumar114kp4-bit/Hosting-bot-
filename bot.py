@@ -12,7 +12,7 @@ import time
 import itertools
 import collections
 from datetime import datetime, timedelta, timezone
-from queue import Queue
+from queue import Queue, Full, Empty
 import psutil
 import sqlite3
 import logging
@@ -126,7 +126,7 @@ except OSError as _exc:
 
 
 # --- Logging setup (console + rotating file, tokens are masked) ------------
-_TOKEN_PATTERN = re.compile(r'\d{6,}:[A-Za-z0-9_-]{30,}')
+_TOKEN_PATTERN = re.compile(r'(?<!\d)\d{6,}:[A-Za-z0-9_-]{30,}')   # v30: lookbehind keeps a long digit run linear
 
 
 _SECRET_VALUES = set()     # exact secrets known at run time, masked wherever they would be logged
@@ -216,9 +216,17 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v29'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v30'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
+# v30: Telegram heartbeat. The polling side stamps it on every answer from Telegram (empty answers too), the handler
+# threads register while they run, and a watchdog thread (start_watchdog) plus /health read it. See tg_stuck_reason.
+TG_WORKERS = 20                        # handler threads of the bot (telebot worker pool)
+TG_STALE_SECONDS = 180                 # no answer from Telegram for this long -> stuck
+TG_BUSY_SECONDS = 120                  # every handler thread busy for this long -> stuck
+TG_HB_LOCK = threading.Lock()
+TG_HB = {'polling_started': False, 'poll_ok': time.time(), 'probe_ok': 0.0, 'probe_running': False,
+         'busy': {}, 'incident': None}
 user_subscriptions = {}
 user_files = {}
 active_users = set()
@@ -892,6 +900,146 @@ def sandbox_log_startup():
         logger.warning("Sandbox: switched OFF, hosted scripts can see everything this bot can see.")
 
 
+# --- v30: Telegram heartbeat and watchdog -------------------------------------------------------------------------------
+def tg_stuck_reason(now=None, poll_ok=None, busy_starts=None, workers=None):
+    """'' while the Telegram side is fine, else a short reason. With no arguments it reads the live heartbeat;
+    with arguments it is a pure decision (used by the offline tests)."""
+    if now is None:
+        now = time.time()
+    if poll_ok is None or busy_starts is None:
+        with TG_HB_LOCK:
+            if not TG_HB['polling_started']:
+                return ''                       # start-up is not judged: polling has not started yet
+            if poll_ok is None:
+                poll_ok = TG_HB['poll_ok']
+            if busy_starts is None:
+                busy_starts = list(TG_HB['busy'].values())
+    if workers is None:
+        workers = TG_WORKERS
+    if now - poll_ok > TG_STALE_SECONDS:
+        return 'no answer from Telegram for %ds' % int(now - poll_ok)
+    if workers and len(busy_starts) >= workers and now - min(busy_starts) > TG_BUSY_SECONDS:
+        return 'all %d handler threads busy for over %ds' % (workers, TG_BUSY_SECONDS)
+    return ''
+
+
+def tg_thread_dump():
+    """Stacks of all threads as text for the bot log (secrets masked, size capped)."""
+    import traceback
+    names = {t.ident: t.name for t in threading.enumerate()}
+    out = []
+    for ident, frame in sys._current_frames().items():
+        out.append('--- thread %s ---' % names.get(ident, ident))
+        out.append(''.join(traceback.format_stack(frame, limit=15)).rstrip())
+    return redact_secrets('\n'.join(out))[:60000]
+
+
+def tg_thread_summary():
+    """Short plain-text picture of the threads, for the owner's /threads command."""
+    now = time.time()
+    with TG_HB_LOCK:
+        poll_ok, probe_ok = TG_HB['poll_ok'], TG_HB['probe_ok']
+        busy = list(TG_HB['busy'].values())
+        started = TG_HB['polling_started']
+    reason = tg_stuck_reason(now, poll_ok, busy, TG_WORKERS) if started else ''
+    groups = collections.Counter(re.sub(r'[\s_-]*\d+$', '', t.name) or t.name for t in threading.enumerate())
+    lines = [
+        'Bot %s thread check' % BOT_VERSION,
+        'Status: %s' % (reason or 'ok'),
+        ('Last answer from Telegram: %ss ago' % int(now - poll_ok)) if started else 'Polling: not started yet',
+        ('Last Telegram check: %ss ago' % int(now - probe_ok)) if probe_ok else 'Last Telegram check: none yet',
+        'Handlers running: %s of %s' % (len(busy), TG_WORKERS) + (' (oldest %ss)' % int(now - min(busy)) if busy else ''),
+        'Threads alive: %s' % sum(groups.values()),
+    ]
+    lines += ['  %s: %s' % (name, n) for name, n in groups.most_common(10)]
+    return '\n'.join(lines)
+
+
+def _tg_probe():
+    """Asks Telegram who the bot is, in a thread of its own: the watchdog never waits on the network itself."""
+    with TG_HB_LOCK:
+        if TG_HB['probe_running']:
+            return
+        TG_HB['probe_running'] = True
+
+    def _run():
+        try:
+            bot.get_me()
+            with TG_HB_LOCK:
+                TG_HB['probe_ok'] = time.time()
+        except Exception as exc:
+            logger.debug("Telegram check failed (%s)", type(exc).__name__)
+        finally:
+            with TG_HB_LOCK:
+                TG_HB['probe_running'] = False
+    threading.Thread(target=_run, name='tg-probe', daemon=True).start()
+
+
+def _tg_alert_owner(text):
+    """One private message to the owner, sent from its own thread."""
+    def _send():
+        try:
+            bot.send_message(OWNER_ID, text)
+        except Exception as exc:
+            logger.debug("Owner alert not sent (%s)", type(exc).__name__)
+    threading.Thread(target=_send, name='tg-alert', daemon=True).start()
+
+
+def telegram_watchdog_loop():
+    """v30 watchdog. Every 15 seconds it checks the Telegram heartbeat. When the Telegram side is stuck it:
+    (1) writes the stack of every thread to the bot log, (2) tells the owner once, (3) stops the polling loop so a new
+    one starts (asked again every minute), and (4) if it is still stuck 120 seconds after that while Telegram itself
+    answers, ends the process so the host starts it again. It only reads the heartbeat and never blocks on Telegram."""
+    SHUTDOWN_EVENT.wait(30)
+    next_probe = 0.0
+    while not SHUTDOWN_EVENT.is_set():
+        try:
+            now = time.time()
+            if now >= next_probe:
+                next_probe = now + 60
+                _tg_probe()
+            reason = tg_stuck_reason(now)
+            with TG_HB_LOCK:
+                inc = TG_HB['incident']
+            if reason and inc is None:
+                inc = {'start': now, 'requested': 0.0, 'net_logged': False}
+                with TG_HB_LOCK:
+                    TG_HB['incident'] = inc
+                logger.error("Telegram side stuck: %s. Writing thread stacks to the log and restarting polling.", reason)
+                logger.error("Thread stacks at the stuck moment:\n%s", tg_thread_dump())
+                _tg_alert_owner("Bot ka Telegram part atak gaya tha (%s). Thread details bot ke log mein hain. "
+                                "Polling dobara chalu kar raha hoon; 2 minute mein theek na hua to bot khud restart hoga."
+                                % reason)
+            elif not reason and inc is not None:
+                logger.warning("Telegram side answers again (it was stuck for %ss).", int(now - inc['start']))
+                with TG_HB_LOCK:
+                    TG_HB['incident'] = None
+                inc = None
+            if inc is not None:
+                if now - inc['requested'] >= 60:
+                    inc['requested'] = now
+                    try:
+                        bot.stop_polling()          # the polling loop starts a fresh polling thread
+                        logger.warning("Asked polling to restart (%s).", reason)
+                    except Exception as exc:
+                        logger.warning("Could not ask polling to restart (%s)", type(exc).__name__)
+                if now - inc['start'] >= 120:
+                    with TG_HB_LOCK:
+                        probe_fresh = now - TG_HB['probe_ok'] < TG_STALE_SECONDS
+                    if probe_fresh:
+                        logger.critical("Still stuck 120s after the restart request (%s) while Telegram answers. "
+                                        "Ending the process so the host restarts it.", reason)
+                        logging.shutdown()
+                        os._exit(1)
+                    if not inc['net_logged']:
+                        inc['net_logged'] = True
+                        logger.warning("Telegram cannot be reached right now (no answer to the check). "
+                                       "Not restarting the process; it will recover with the network.")
+        except Exception:
+            logger.exception("Telegram watchdog check failed")
+        SHUTDOWN_EVENT.wait(15)
+
+
 # --- Flask keep-alive + health endpoint ---
 app = Flask('demon_hosting_keepalive')
 
@@ -904,15 +1052,19 @@ def home():
 @app.route('/health')
 def health():
     try:
+        # v30: 503 when the Telegram side is stuck (no answer from Telegram for a long time). Only the status code
+        # changes: the pinger just logs it and nothing is restarted from here (the watchdog decides that).
+        stuck = tg_stuck_reason()
         with STATE_LOCK:
             running = sum(1 for info in bot_scripts.values()
                           if info.get('process') and info['process'].poll() is None)
             tracked = len(bot_scripts)
-        return jsonify(status='ok', version=BOT_VERSION, uptime_seconds=int(time.time() - HOST_START_TIME),
+        return jsonify(status=('stuck' if stuck else 'ok'), telegram=(stuck or 'answering'), version=BOT_VERSION,
+                       uptime_seconds=int(time.time() - HOST_START_TIME),
                        scripts_running=running, scripts_tracked=tracked,
                        users=len(active_users), polling_restarts=HEALTH_STATE['poll_restarts'],
                        sandbox_mode=SANDBOX_MODE, isolation=('off' if SANDBOX_MODE == 'off' else _SANDBOX_STATE['level']),
-                       auto_backup=auto_backup_health())
+                       auto_backup=auto_backup_health()), (503 if stuck else 200)
     except Exception:  # never let the health page crash
         logger.exception("Health endpoint error")
         return jsonify(status='error'), 500
@@ -2694,6 +2846,7 @@ class SafeTeleBot(telebot.TeleBot):
 
     def _guard(self, parent, args, kwargs, kind):
         soft = 0
+        waited = 0                           # v30: at most about a minute of rate-limit waiting per call
         for attempt in range(5):
             try:
                 return parent(*args, **kwargs)
@@ -2702,6 +2855,9 @@ class SafeTeleBot(telebot.TeleBot):
                 code = getattr(exc, 'error_code', None)
                 if code == 429 or 'too many requests' in desc:
                     wait = min(_retry_after_seconds(exc) + 1, 60)
+                    if waited + wait > 60:
+                        raise
+                    waited += wait
                     logger.warning("Telegram rate limit on %s; waiting %ss (try %s)", kind, wait, attempt + 1)
                     time.sleep(wait)
                     continue
@@ -2843,7 +2999,10 @@ class SafeTeleBot(telebot.TeleBot):
 
     def process_new_updates(self, updates):
         """Updates from groups, supergroups and channels are dropped first (v29: the bot works in private chats only).
-        An update that was already handled (same update_id) is dropped."""
+        An update that was already handled (same update_id) is dropped.
+        v30: every call (also an empty answer from Telegram) stamps the Telegram heartbeat read by the watchdog."""
+        with TG_HB_LOCK:
+            TG_HB['poll_ok'] = time.time()
         inbound = [u for u in updates if not _group_update(u)]
         if len(inbound) != len(updates):
             logger.debug("Dropped %s update(s) from group or channel chats", len(updates) - len(inbound))
@@ -2862,9 +3021,14 @@ class SafeTeleBot(telebot.TeleBot):
         if _is_non_private(message):
             return None
         _INBOUND.chat_type = _chat_type_of(message)
+        tid = threading.get_ident()          # v30: this handler thread is busy until the call ends (watchdog reads it)
+        with TG_HB_LOCK:
+            TG_HB['busy'][tid] = time.time()
         try:
             return super()._run_middlewares_and_handler(message, handlers, middlewares, update_type)
         finally:
+            with TG_HB_LOCK:
+                TG_HB['busy'].pop(tid, None)
             _INBOUND.chat_type = None
 
     def _notify_next_handlers(self, new_messages):
@@ -3061,7 +3225,7 @@ class GlobalErrorHandler(telebot.ExceptionHandler):
 
 
 # Initialize bot
-bot = SafeTeleBot(BOT_TOKEN, threaded=True, num_threads=20, skip_pending=True,
+bot = SafeTeleBot(BOT_TOKEN, threaded=True, num_threads=TG_WORKERS, skip_pending=True,
                   exception_handler=GlobalErrorHandler())
 
 
@@ -3177,16 +3341,35 @@ def _group_log_card(event_type, user_id=None, name=None, username=None, rows=(),
     return ui_cap(redact_secrets('\n'.join(out)))
 
 
+def _log_group_enqueue(item):
+    """v30: put one card in the log queue without ever waiting. When the queue is full the OLDEST card is dropped so
+    the newest one is kept. Returns False only if the card could not be queued."""
+    try:
+        _LOG_GROUP_QUEUE.put_nowait(item)
+        return True
+    except Full:
+        pass
+    try:
+        _LOG_GROUP_QUEUE.get_nowait()
+        _LOG_GROUP_QUEUE.task_done()
+    except Empty:
+        pass
+    try:
+        _LOG_GROUP_QUEUE.put_nowait(item)
+        return True
+    except Full:
+        return False
+
+
 def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), note=None):
-    """Queue one premium card for the log group. Never raises and never waits: a full queue drops the card.
+    """Queue one premium card for the log group. Never raises and never waits: a full queue drops the oldest card.
     rows: (emoji, label, value) or (emoji, label, value, code=True). Returns False when the log is off or dropped."""
     try:
         if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS:
             return False
         fields = {'user_id': user_id, 'name': name, 'username': username, 'rows': list(rows), 'note': note}
         _ensure_log_group_worker()
-        _LOG_GROUP_QUEUE.put_nowait((event_type, fields))
-        return True
+        return _log_group_enqueue((event_type, fields))
     except Exception as exc:
         logger.warning("Group log skipped (%s)", type(exc).__name__)
         return False
@@ -3531,7 +3714,7 @@ _SCAN_RULES = [
     ('reads saved passwords or wallets', 'HIGH',
      re.compile(r'[/\\]Login Data\b|key4\.db|logins\.json|Local Extension Settings|wallet\.dat|Cookies\.sqlite')),
     ('opens a remote shell', 'HIGH',
-     re.compile(r'pty\.spawn|dup2\(\s*\w+(?:\.\w+)*\.fileno\(\)|/bin/(?:ba)?sh\s+-i\b|bash\s+-i\s*>&|\bnc\s+(?:-\w*e|-c)\b|\bncat\b[^\n]*\s-e\s')),
+     re.compile(r'pty\.spawn|dup2\(\s*\w+(?:\.\w+)*\.fileno\(\)|/bin/(?:ba)?sh\s+-i\b|bash\s+-i\s*>&|\bnc\s+(?:-\w*e|-c)\b|\bncat\b[^\n]{0,200}?\s-e\s')),
     ('mining software', 'HIGH',
      re.compile(r'xmrig|stratum\+(?:tcp|ssl)://|minerd|cryptonight|nicehash', re.I)),
     ('tries to gain root', 'HIGH',
@@ -3973,6 +4156,20 @@ def security_incident(uid, what, owner_id=None, file_name=None):
     send_group_log('security', user_id=uid, rows=security_rows)
     return first_time
 
+def _sec_notice_async(attr, obj):
+    """v30: the notice to a banned user is sent from a thread of its own. This check runs in the polling thread, and
+    a slow or rate-limited Telegram call there would stop all updates."""
+    def _send():
+        try:
+            if attr == 'callback_query':
+                bot.answer_callback_query(obj.id, "❌ You are banned from using this bot.", show_alert=True)
+            elif attr == 'message' and getattr(obj.chat, 'type', '') == 'private':
+                bot.send_message(obj.chat.id, MSG_BANNED, parse_mode='HTML')
+        except Exception:
+            pass
+    threading.Thread(target=_send, name='ban-notice', daemon=True).start()
+
+
 def _sec_blocked_update(update):
     """True when the update comes from a banned user (not an admin). Such updates are dropped;
     the person gets a short notice at most once a minute."""
@@ -3988,13 +4185,7 @@ def _sec_blocked_update(update):
         now = time.time()
         if now - _SEC_NOTICE_AT.get(uid, 0) > 60:
             _SEC_NOTICE_AT[uid] = now
-            try:
-                if attr == 'callback_query':
-                    bot.answer_callback_query(obj.id, "❌ You are banned from using this bot.", show_alert=True)
-                elif attr == 'message' and getattr(obj.chat, 'type', '') == 'private':
-                    bot.send_message(obj.chat.id, MSG_BANNED, parse_mode='HTML')
-            except Exception:
-                pass
+            _sec_notice_async(attr, obj)
         return True
     return False
 
@@ -14285,6 +14476,7 @@ def start_watchdog():
     if WATCHDOG_STARTED: return
     WATCHDOG_STARTED = True
     threading.Thread(target=watchdog_loop, name="script-watchdog", daemon=True).start()
+    threading.Thread(target=telegram_watchdog_loop, name="telegram-watchdog", daemon=True).start()   # v30
     harden_host_storage()
     start_runtime_watch()
 
@@ -15163,6 +15355,16 @@ def run_polling_forever():
     while not SHUTDOWN_EVENT.is_set():
         started = time.time()
         HEALTH_STATE['last_poll_start'] = datetime.now().isoformat(timespec='seconds')
+        with TG_HB_LOCK:
+            TG_HB['polling_started'] = True
+            TG_HB['poll_ok'] = time.time()
+        if not SHUTDOWN_EVENT.is_set():
+            # telebot's infinity_polling does not start at all while a stop request is still set (the watchdog's
+            # restart request can land in that gap): clear it here, the shutdown path never reaches this line.
+            try:
+                bot._TeleBot__stop_polling.clear()
+            except AttributeError:
+                pass
         try:
             bot.infinity_polling(logger_level=logging.INFO, timeout=60, long_polling_timeout=30,
                                  skip_pending=first_run)
@@ -15207,6 +15409,17 @@ def acquire_instance_lock(path=None):
 
 
 # --- Main Execution ---
+@bot.message_handler(commands=['threads'], func=lambda m: m.chat.type == 'private')
+def cmd_threads(message):
+    """v30, owner only: a short picture of the bot's threads and of the Telegram heartbeat. Others get no reply."""
+    if message.from_user.id != OWNER_ID:
+        return
+    try:
+        bot.send_message(message.chat.id, tg_thread_summary())
+    except Exception as exc:
+        logger.warning("/threads reply failed (%s)", type(exc).__name__)
+
+
 @bot.message_handler(func=lambda m: m.chat.type == 'private' and bool(m.text) and not m.text.startswith('/'),
                      content_types=['text'])
 def handle_stale_text(message):
