@@ -1,5 +1,15 @@
 # Hosting-bot-
 
+## v29: private chats only
+
+- The bot works only in private chats. Updates from groups, supergroups and channels are dropped before any handler runs: no replies, no "not allowed" notes, no ban or security action, no new-user registration and no file download can start from a group. Inline queries are ignored.
+- A file uploaded in a group is never hosted. Uploads and commands work in private chats only.
+- The log cards still go to the log group (`LOG_GROUP`, default `@U_BOTS_Chats`). That path is unchanged.
+- If a chat type cannot be read, the update is let through (only a known group, supergroup or channel is dropped).
+- A failed start now logs the real exception type and message to the bot log. The owner and admins get a short reason in their private chats. Users still see the same short card. A start that already sent its result no longer adds a second generic "failed" card.
+- Private chat behaviour is otherwise unchanged. Version shown as `v29`.
+- Not run live: checked by compile and by a standalone test set only.
+
 ## v28: fixes to v27 (false blocks)
 
 - MEDIUM no longer stops a start. It only alerts the owner and admins (the bot still starts). Set `STRICT_SCAN = True` in the code to make MEDIUM block again.
