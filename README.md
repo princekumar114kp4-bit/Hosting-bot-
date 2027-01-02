@@ -1,5 +1,17 @@
 # Hosting-bot-
 
+## v31: polling loop fix (bot stops replying after a ban or a repeated update)
+
+- Root cause: the private-chat filter dropped some updates (group, banned user, repeated) before the library moved the update offset past them. Telegram sent the same unconfirmed update again at once, it was dropped again, and the polling loop spun in a tight loop. The dedup memory expired every 10 minutes, which re-armed the loop. This is why the log showed millions of "Dropped 1 re-delivered update" lines.
+- Fix: the offset now moves past every update in a batch before any filtering. Dropped updates still count as a heartbeat. The dedup memory is small and bounded and only a safety net. Polling restarts keep the last update number.
+- A handler or batch error never escapes into the polling thread. An update that fails 3 times is skipped for good and the offset keeps moving.
+- Watchdog: at most one polling recovery per 5 minutes. After 3 recoveries that did not help, while Telegram still answers, the process exits with code 1 (same `os._exit` path as before).
+- Logs: per-update drop lines are summarised once per 60 seconds. A global filter caps any repeated line at 10 per minute.
+- Log group: BOT STARTED and BOT STOPPED cards are no longer sent to the log group. Ban, file upload/hosting, user join, security, unban cards are unchanged.
+- Interim workaround for a deployed v30 bot: a quick restart on Railway clears the stall.
+- Version shown as `v31`.
+- Not run live. Checked with an offline fake-Telegram harness (`tests/loop_tests.py`: fails on v30, passes on v31), the freeze, gate and run test sets.
+
 ## v30: freeze fix (bot stops replying but the process stays up)
 
 - Most likely cause: the Telegram side stalls while the process and the health page keep running. Handler threads or the polling thread wait on a slow Telegram call, and the rate-limit retry could wait for minutes. Updates then queue up with no error. A restart clears it. (Not confirmed from logs; the watchdog below will show the real stack next time.)
