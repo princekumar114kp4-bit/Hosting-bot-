@@ -1,6 +1,44 @@
 # Hosting-bot-
 
-## v34: theme buttons fixed, Cyber Neon default, visible /start animation (current)
+## v35: /start is one video card (current)
+What changed from v34:
+- The multi-step text animation for /start is removed. Each /start now does three things, in order:
+  1. A small reaction (ghost, falls back to ⚡ and 🔥) on the user's /start. It is removed after about 3.2 seconds.
+  2. A small flash, "✨ 🦋 ✨ / Ready!", sent and deleted after about 0.3 seconds.
+  3. ONE video message. Its caption is the dashboard card and its buttons are attached. An optional butterfly reaction is put on the card.
+- The card shows the title (BOT_TITLE), "Next-Gen Hosting Studio", the status with the current theme (Cyber Neon by default), the masked account number, the KEY FEATURES list (only things the bot really does) and a closing line. The caption stays under Telegram's 1024-character limit. For long names the title is shortened, and the card drops features if needed.
+- Card fallbacks: full card, then compact card, then minimal card. If no video can be sent at all, the same card goes out as a normal text message with the same buttons.
+- Welcome video sources, in order:
+  1. A file_id saved in the database with `/setwelcome`.
+  2. `welcome_video.mp4` beside bot.py. It is uploaded once and its file_id is saved for next time.
+  3. `BANNER_VIDEO` environment variable (a video link), if set.
+  4. None: the text card.
+  A saved file_id that Telegram refuses falls back silently to the next source, with one log line.
+- New owner/admin commands (private chat only, owner and admins only):
+  - `/setwelcome`: reply to a video (or send a video with the caption `/setwelcome`) to save it. Videos sent as animations or as video files also work. A short confirmation follows, then a /start preview.
+  - `/welcomevideo`: shows which welcome video is saved.
+  - `/delwelcome`: clears the saved welcome video.
+  These are listed under "Admin Features" in the admin help.
+- The effect (`START_EFFECT_ID`) is tried first. If Telegram refuses it, the message is sent again without the effect, and the log says "effect rejected".
+- Every step runs off the handler thread with a hard time limit. The /start handler returns at once. One run per person at a time, so rapid /start presses do not stack.
+- Each /start writes ONE INFO log line, for example `start: reaction ok, flash ok, video saved failed: ..., card text ok, card ok, butterfly reaction ok`. Tokens are never written to the log.
+- The dashboard buttons all go to real handlers. None of them shows the old-button note.
+- Unchanged from v34: security scanner, bans, run-time watch, private-chat-only gate, owner DM alerts, no group posts, no token in the code (BOT_TOKEN from the environment only). Theme screens and Cyber Neon stay.
+- `/health` now reports `v35`.
+
+Environment variables:
+- `BOT_TOKEN` (required, from the environment only).
+- `START_EFFECT_ID`, `BUTTERFLY_EMOJI_ID`, `GHOST_EMOJI_ID`, `WELCOME_VIDEO_FILE` as before.
+- `BANNER_VIDEO` (new, optional): a video link used when no welcome video is saved or found.
+
+Not yet verified live on Telegram (offline tests only):
+- The reaction, the flash, the video message and the effect depend on Telegram accepting them. The tests use a fake Telegram side.
+- Whether an old reply keyboard from a previous version stays on the screen after /start on the user's app is not verified. The flash is sent without a keyboard so it does not replace one.
+- Telegram file_ids are tied to the bot that uploaded them. A saved id from another bot will be refused and the fallback is used.
+
+Offline tests: `tests/v35_tests.py` (caption limits, video-first path, fallbacks, /setwelcome permissions, button routing, handler timing). The other test files (`v34_tests.py`, `v33_tests.py`, `run_tests.py`, `regress_run_tests.py`, `gate_tests.py`, `freeze_tests.py`, `loop_tests.py`, `no_group_tests.py`, `panel_tests.py`) still run and pass.
+
+## v34: theme buttons fixed, Cyber Neon default, visible /start animation (history)
 What changed from v33:
 - Theme buttons work. In v33, every inline button went to the "old button" note, so tapping a theme (or Back, or Open Home on the NEED HELP card) did nothing. The live inline buttons (`v33_` data and `back_to_main`) now go to the normal handler. If one of them fails, the user gets a short "try again" answer, never the old-button note. Genuinely old buttons still get the old-button note and the menu.
 - Cyber Neon is the default. New users and the global default both start on Cyber Neon. Auto Rotate is off by default and runs only when the owner picks Global Auto Rotate or a user picks Auto Rotate. The theme screens show "Current: Cyber Neon" with a check mark on the chosen theme. Theme choices are still saved in the database.
