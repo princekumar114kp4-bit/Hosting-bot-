@@ -149,6 +149,41 @@ class _RedactingFormatter(logging.Formatter):
         return redact_secrets(super().format(record))
 
 
+class _RateLimitFilter(logging.Filter):
+    """v31: at most LIMIT lines with the same message text per WINDOW seconds and handler. Lines over the limit are
+    counted and reported in the next line that gets through. A loop can no longer write millions of lines."""
+    LIMIT = 10
+    WINDOW = 60.0
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._state = {}
+
+    def filter(self, record):
+        try:
+            key = (record.name, record.levelno, str(record.msg)[:160])
+            now = time.time()
+            with self._lock:
+                st = self._state.get(key)
+                if st is None or now - st[0] >= self.WINDOW:
+                    lost = st[2] if st else 0
+                    if len(self._state) > 800:
+                        self._state.clear()
+                    st = self._state[key] = [now, 1, 0]
+                    if lost:
+                        record.msg = record.getMessage() + ' [%d similar lines skipped]' % lost
+                        record.args = ()
+                    return True
+                if st[1] < self.LIMIT:
+                    st[1] += 1
+                    return True
+                st[2] += 1
+                return False
+        except Exception:
+            return True
+
+
 def _setup_logging():
     root = logging.getLogger()
     if getattr(root, '_demon_configured', False):
@@ -157,11 +192,13 @@ def _setup_logging():
     fmt = _RedactingFormatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
     console = logging.StreamHandler()
     console.setFormatter(fmt)
+    console.addFilter(_RateLimitFilter())
     root.addHandler(console)
     try:
         file_handler = RotatingFileHandler(os.path.join(LOG_DIR, 'bot.log'), maxBytes=5 * 1024 * 1024,
                                            backupCount=5, encoding='utf-8')
         file_handler.setFormatter(fmt)
+        file_handler.addFilter(_RateLimitFilter())
         root.addHandler(file_handler)
     except OSError as exc:
         sys.stderr.write(f"Could not open the log file ({exc}); logging to console only.\n")
@@ -216,7 +253,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v30'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v31'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 # v30: Telegram heartbeat. The polling side stamps it on every answer from Telegram (empty answers too), the handler
@@ -224,6 +261,8 @@ HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 TG_WORKERS = 20                        # handler threads of the bot (telebot worker pool)
 TG_STALE_SECONDS = 180                 # no answer from Telegram for this long -> stuck
 TG_BUSY_SECONDS = 120                  # every handler thread busy for this long -> stuck
+TG_RECOVERY_GAP = 300                 # v31: at most one polling recovery per 5 minutes
+TG_RECOVERY_MAX = 3                   # v31: after 3 recoveries that did not help the process ends (Railway restarts it)
 TG_HB_LOCK = threading.Lock()
 TG_HB = {'polling_started': False, 'poll_ok': time.time(), 'probe_ok': 0.0, 'probe_running': False,
          'busy': {}, 'incident': None}
@@ -986,10 +1025,11 @@ def _tg_alert_owner(text):
 
 
 def telegram_watchdog_loop():
-    """v30 watchdog. Every 15 seconds it checks the Telegram heartbeat. When the Telegram side is stuck it:
-    (1) writes the stack of every thread to the bot log, (2) tells the owner once, (3) stops the polling loop so a new
-    one starts (asked again every minute), and (4) if it is still stuck 120 seconds after that while Telegram itself
-    answers, ends the process so the host starts it again. It only reads the heartbeat and never blocks on Telegram."""
+    """v30/v31 watchdog. Every 15 seconds it checks the Telegram heartbeat (any answer from Telegram, dropped updates
+    included). When the Telegram side is stuck it: (1) writes the stack of every thread to the bot log, (2) tells the
+    owner once, (3) stops the polling loop so a new one starts, at most once per 5 minutes, and (4) after 3 such
+    recoveries that did not help, while Telegram itself answers, ends the process so the host starts it again.
+    It only reads the heartbeat and never blocks on Telegram."""
     SHUTDOWN_EVENT.wait(30)
     next_probe = 0.0
     while not SHUTDOWN_EVENT.is_set():
@@ -1002,7 +1042,7 @@ def telegram_watchdog_loop():
             with TG_HB_LOCK:
                 inc = TG_HB['incident']
             if reason and inc is None:
-                inc = {'start': now, 'requested': 0.0, 'net_logged': False}
+                inc = {'start': now, 'requested': 0.0, 'attempts': 0, 'net_logged': False}
                 with TG_HB_LOCK:
                     TG_HB['incident'] = inc
                 logger.error("Telegram side stuck: %s. Writing thread stacks to the log and restarting polling.", reason)
@@ -1015,26 +1055,30 @@ def telegram_watchdog_loop():
                 with TG_HB_LOCK:
                     TG_HB['incident'] = None
                 inc = None
-            if inc is not None:
-                if now - inc['requested'] >= 60:
-                    inc['requested'] = now
-                    try:
-                        bot.stop_polling()          # the polling loop starts a fresh polling thread
-                        logger.warning("Asked polling to restart (%s).", reason)
-                    except Exception as exc:
-                        logger.warning("Could not ask polling to restart (%s)", type(exc).__name__)
-                if now - inc['start'] >= 120:
-                    with TG_HB_LOCK:
-                        probe_fresh = now - TG_HB['probe_ok'] < TG_STALE_SECONDS
+            # v31: at most one polling recovery per TG_RECOVERY_GAP (5 minutes). When TG_RECOVERY_MAX recoveries did not
+            # help and Telegram itself answers, the process ends so the host (Railway) starts it again.
+            if inc is not None and now - inc['requested'] >= TG_RECOVERY_GAP:
+                with TG_HB_LOCK:
+                    probe_fresh = now - TG_HB['probe_ok'] < TG_STALE_SECONDS
+                if inc['attempts'] >= TG_RECOVERY_MAX:
                     if probe_fresh:
-                        logger.critical("Still stuck 120s after the restart request (%s) while Telegram answers. "
-                                        "Ending the process so the host restarts it.", reason)
+                        logger.critical("Still stuck after %s polling recoveries (%s) while Telegram answers. "
+                                        "Ending the process so the host restarts it.", inc['attempts'], reason)
                         logging.shutdown()
                         os._exit(1)
                     if not inc['net_logged']:
                         inc['net_logged'] = True
                         logger.warning("Telegram cannot be reached right now (no answer to the check). "
                                        "Not restarting the process; it will recover with the network.")
+                else:
+                    inc['requested'] = now
+                    inc['attempts'] += 1
+                    try:
+                        bot.stop_polling()          # the polling loop starts a fresh polling thread
+                        logger.warning("Asked polling to restart (recovery %s of %s, %s).",
+                                       inc['attempts'], TG_RECOVERY_MAX, reason)
+                    except Exception as exc:
+                        logger.warning("Could not ask polling to restart (%s)", type(exc).__name__)
         except Exception:
             logger.exception("Telegram watchdog check failed")
         SHUTDOWN_EVENT.wait(15)
@@ -1999,6 +2043,70 @@ def _update_already_seen(update_id):
         while len(UPDATE_SEEN) > UPDATE_SEEN_MAX or (UPDATE_SEEN and now - next(iter(UPDATE_SEEN.values())) > UPDATE_SEEN_TTL):
             UPDATE_SEEN.popitem(last=False)
     return False
+
+
+# v31: counters for the polling side. Dropped updates are counted and reported once a minute, never line by line.
+DROP_LOCK = threading.Lock()
+DROP_STATS = collections.Counter()
+DROP_LAST_LOG = [0.0]
+MSG_UPDATE = collections.OrderedDict()   # (chat id, message id) -> update id, to name the update of a failed handler
+MSG_UPDATE_MAX = 2000
+POISON_FAILS = collections.OrderedDict() # update id -> handler failures so far
+POISON_MAX = 500
+POISON_LIMIT = 3                          # a handler failing this many times on one update: the update is skipped for good
+
+
+def _drop_summary(dropped):
+    """Adds the dropped counts and writes at most one summary line per 60 seconds."""
+    if not dropped:
+        return
+    with DROP_LOCK:
+        DROP_STATS.update(dropped)
+        now = time.time()
+        if now - DROP_LAST_LOG[0] < 60 or not DROP_STATS:
+            return
+        stats = dict(DROP_STATS)
+        DROP_STATS.clear()
+        DROP_LAST_LOG[0] = now
+    logger.info("Dropped updates in the last minute: %s", ', '.join('%s %s' % (v, k) for k, v in sorted(stats.items())))
+
+
+def _remember_update_message(update):
+    """Keeps which update a message belongs to (bounded), so a failing handler can be named in the log."""
+    msg = getattr(update, 'message', None) or getattr(getattr(update, 'callback_query', None), 'message', None)
+    chat = getattr(msg, 'chat', None)
+    if chat is None or not isinstance(getattr(update, 'update_id', None), int):
+        return
+    with DROP_LOCK:
+        MSG_UPDATE[(chat.id, getattr(msg, 'message_id', None))] = update.update_id
+        while len(MSG_UPDATE) > MSG_UPDATE_MAX:
+            MSG_UPDATE.popitem(last=False)
+
+
+def _handler_failed(exc, args):
+    """A handler raised: it is logged (type only, no raw text), counted per update, and never re-raised into polling.
+    The update offset already moved past the update, so Telegram does not send it again. After POISON_LIMIT failures
+    on one update it is marked skipped."""
+    uid = None
+    try:
+        msg = next((a for a in args if getattr(a, 'chat', None) is not None and hasattr(a, 'message_id')), None)
+        if msg is not None:
+            uid = MSG_UPDATE.get((msg.chat.id, msg.message_id))
+    except Exception:
+        uid = None
+    if uid is None:
+        logger.error("Handler error (%s); polling goes on.", type(exc).__name__)
+        return
+    with DROP_LOCK:
+        n = POISON_FAILS.get(uid, 0) + 1
+        POISON_FAILS[uid] = n
+        POISON_FAILS.move_to_end(uid)
+        while len(POISON_FAILS) > POISON_MAX:
+            POISON_FAILS.popitem(last=False)
+    if n == POISON_LIMIT:
+        logger.error("Update %s failed %s times (%s): skipped for good; polling goes on.", uid, n, type(exc).__name__)
+    else:
+        logger.error("Handler error (%s) on update %s (attempt %s).", type(exc).__name__, uid, n)
 
 
 def _nav_get(chat_id):
@@ -2998,22 +3106,55 @@ class SafeTeleBot(telebot.TeleBot):
             message, _nav_wrap_next_step(callback, getattr(_ACTOR, 'uid', None)), *args, **kwargs)
 
     def process_new_updates(self, updates):
-        """Updates from groups, supergroups and channels are dropped first (v29: the bot works in private chats only).
-        An update that was already handled (same update_id) is dropped.
-        v30: every call (also an empty answer from Telegram) stamps the Telegram heartbeat read by the watchdog."""
+        """v31. The offset moves past EVERY update of the batch first (also the ones dropped below). telebot only moves
+        its offset for updates it gets, so dropping one here used to leave the offset behind: Telegram sent the same
+        update again at once, the repeat was dropped, and the loop never ended.
+        Groups/channels, banned users and repeated update ids are dropped quietly (one summary a minute). Nothing in
+        here can raise into the polling loop. Every call (also an empty answer) is a Telegram heartbeat for the watchdog."""
         with TG_HB_LOCK:
             TG_HB['poll_ok'] = time.time()
-        inbound = [u for u in updates if not _group_update(u)]
-        if len(inbound) != len(updates):
-            logger.debug("Dropped %s update(s) from group or channel chats", len(updates) - len(inbound))
-        updates = inbound
-        fresh = [u for u in updates if not _update_already_seen(getattr(u, 'update_id', None))]
-        if len(fresh) != len(updates):
-            logger.info("Dropped %s re-delivered update(s)", len(updates) - len(fresh))
-        allowed = [u for u in fresh if not _sec_blocked_update(u)]
-        if len(allowed) != len(fresh):
-            logger.info("Dropped %s update(s) from banned users", len(fresh) - len(allowed))
-        return super().process_new_updates(allowed)
+        if not updates:
+            return None
+        ids = [u.update_id for u in updates if isinstance(getattr(u, 'update_id', None), int)]
+        if ids and max(ids) > self.last_update_id:
+            self.last_update_id = max(ids)
+        keep = []
+        dropped = collections.Counter()
+        for u in updates:
+            try:
+                if _group_update(u):
+                    dropped['group update'] += 1
+                elif _update_already_seen(getattr(u, 'update_id', None)):
+                    dropped['repeated update'] += 1
+                elif _sec_blocked_update(u):
+                    dropped['update from a banned user'] += 1
+                else:
+                    keep.append(u)
+            except Exception as exc:
+                dropped['update with error'] += 1
+                logger.debug("Update skipped (%s)", type(exc).__name__)
+        _drop_summary(dropped)
+        if not keep:
+            if dropped['repeated update'] and len(dropped) == 1:
+                time.sleep(0.5)          # only repeats came back: never spin on them
+            return None
+        for u in keep:
+            _remember_update_message(u)
+        try:
+            return super().process_new_updates(keep)
+        except Exception as exc:
+            logger.error("Update batch error (%s); polling goes on.", type(exc).__name__)
+            return None
+
+    def _exec_task(self, task, *args, **kwargs):
+        """v31: a handler (also a next-step handler) that raises is logged here, never re-raised into the polling loop."""
+        def _safe(*a, **k):
+            try:
+                return task(*a, **k)
+            except Exception as exc:
+                _handler_failed(exc, a)
+                return None
+        return super()._exec_task(_safe, *args, **kwargs)
 
     # Defence in depth (v29): even if an update reaches the dispatcher another way, no handler runs for a group chat
     # and the chat-type check is repeated per message object.
@@ -3026,6 +3167,9 @@ class SafeTeleBot(telebot.TeleBot):
             TG_HB['busy'][tid] = time.time()
         try:
             return super()._run_middlewares_and_handler(message, handlers, middlewares, update_type)
+        except Exception as exc:
+            _handler_failed(exc, (message,))      # v31: logged and counted, never re-raised into polling
+            return None
         finally:
             with TG_HB_LOCK:
                 TG_HB['busy'].pop(tid, None)
@@ -3361,11 +3505,14 @@ def _log_group_enqueue(item):
         return False
 
 
+# v31: only these cards go to the log group. BOT STARTED / BOT STOPPED are no longer sent there.
+LOG_EVENTS = ('join', 'upload', 'security', 'ban', 'unban')
+
 def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), note=None):
     """Queue one premium card for the log group. Never raises and never waits: a full queue drops the oldest card.
     rows: (emoji, label, value) or (emoji, label, value, code=True). Returns False when the log is off or dropped."""
     try:
-        if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS:
+        if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS or event_type not in LOG_EVENTS:
             return False
         fields = {'user_id': user_id, 'name': name, 'username': username, 'rows': list(rows), 'note': note}
         _ensure_log_group_worker()
@@ -15358,6 +15505,9 @@ def run_polling_forever():
         with TG_HB_LOCK:
             TG_HB['polling_started'] = True
             TG_HB['poll_ok'] = time.time()
+        # v31: the offset survives a polling restart (same bot object); never let it go back.
+        bot.last_update_id = max(getattr(bot, 'last_update_id', 0) or 0, HEALTH_STATE.get('last_update_id', 0) or 0)
+        HEALTH_STATE['last_update_id'] = bot.last_update_id
         if not SHUTDOWN_EVENT.is_set():
             # telebot's infinity_polling does not start at all while a stop request is still set (the watchdog's
             # restart request can land in that gap): clear it here, the shutdown path never reaches this line.
