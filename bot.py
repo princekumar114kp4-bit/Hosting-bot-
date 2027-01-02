@@ -49,7 +49,7 @@ def _env_int(name, default):
 
 
 # Secret: the token is NEVER stored in the code. Set it in your host's environment.
-BOT_TOKEN = os.environ.get('BOT_TOKEN', '9207005759:AAF49YIKK4-bqIVKI3YrUhkUww9Kv5seVMw').strip()
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '').strip()   # required in the environment; never written in the code
 if not BOT_TOKEN:
     sys.stderr.write(
         "\nERROR: BOT_TOKEN is not set.\n"
@@ -61,9 +61,6 @@ OWNER_ID = _env_int('OWNER_ID', 8597878282)
 ADMIN_ID = _env_int('ADMIN_ID', 8439335625)
 YOUR_USERNAME = os.environ.get('YOUR_USERNAME', 'U_BOTS_u').strip() or 'U_BOTS_u'
 UPDATE_CHANNEL = os.environ.get('UPDATE_CHANNEL', 'U_BOT_CHANNEL').strip() or 'U_BOT_CHANNEL'
-# Log group: joins, uploads, start/stop and security events are posted here. The bot must be a member of the group
-# (admin, so it can post). A public @username or a numeric chat id both work. LOG_GROUP='' (empty) switches the log off.
-LOG_GROUP_CHAT = os.environ.get('LOG_GROUP', '@U_BOTS_Chats').strip()
 FREE_USER_LIMIT = _env_int('FREE_USER_LIMIT', 5)
 SUBSCRIBED_USER_LIMIT = _env_int('SUBSCRIBED_USER_LIMIT', 10)
 ADMIN_LIMIT = float('inf')
@@ -253,12 +250,12 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v31'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v33'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 # v30: Telegram heartbeat. The polling side stamps it on every answer from Telegram (empty answers too), the handler
 # threads register while they run, and a watchdog thread (start_watchdog) plus /health read it. See tg_stuck_reason.
-TG_WORKERS = 20                        # handler threads of the bot (telebot worker pool)
+TG_WORKERS = 32                        # handler threads of the bot (telebot worker pool)
 TG_STALE_SECONDS = 180                 # no answer from Telegram for this long -> stuck
 TG_BUSY_SECONDS = 120                  # every handler thread busy for this long -> stuck
 TG_RECOVERY_GAP = 300                 # v31: at most one polling recovery per 5 minutes
@@ -308,7 +305,7 @@ PENDING_ZIP_MAX_TOTAL = 10  # never keep more than this many archives waiting in
 # Settings that only the hosting bot itself needs. A hosted script never gets them (it can still set its own
 # variables of the same name with the Environment button, those are added after this cleaning).
 HOST_ONLY_ENV = frozenset({
-    'OWNER_ID', 'ADMIN_ID', 'YOUR_USERNAME', 'UPDATE_CHANNEL', 'BOT_DATA_DIR', 'LOG_LEVEL', 'LOG_GROUP',
+    'OWNER_ID', 'ADMIN_ID', 'YOUR_USERNAME', 'UPDATE_CHANNEL', 'BOT_DATA_DIR', 'LOG_LEVEL',
     'FREE_USER_LIMIT', 'SUBSCRIBED_USER_LIMIT', 'MAX_UPLOAD_MB', 'MAX_UNZIPPED_MB', 'MAX_ZIP_FILES',
     'MAX_AUTO_RESTARTS', 'SCHEDULED_RESTART_HOURS', 'REFERRALS_PER_REWARD', 'REFERRAL_REWARD_DAYS',
     'DATABASE_URL', 'AI_PROVIDER', 'AI_MODEL', 'AI_BASE_URL',
@@ -1090,7 +1087,10 @@ app = Flask('demon_hosting_keepalive')
 
 @app.route('/')
 def home():
-    return "I am 👿 DEMON 👿 HOSTING BOT"
+    try:
+        return v33_status_html()
+    except Exception:
+        return "I am 👿 DEMON 👿 HOSTING BOT"
 
 
 @app.route('/health')
@@ -1407,6 +1407,770 @@ def ui_raw(text):
 
 def ui_esc(value):
     return value if isinstance(value, UIRaw) else html_escape(str(value))
+
+
+# ===== v33 premium layer ==========================================================================================
+# Card frame, small caps, six themes with auto-rotation, coloured buttons with a 3-step fallback, the /start
+# animation and the status page. Everything here is look-and-feel only. If anything in this layer fails, the bot
+# falls back to the plain v32 text and buttons; it never stops handling messages.
+BOT_TITLE = os.environ.get('BOT_TITLE', 'HOSTING BOT').strip() or 'HOSTING BOT'
+POWERED_BY = os.environ.get('POWERED_BY', 'Demon Hosting').strip() or 'Demon Hosting'
+OWNER_NAME = os.environ.get('OWNER_NAME', "King's Bro").strip() or "King's Bro"
+OWNER_USERNAME = (os.environ.get('OWNER_USERNAME', '').strip().lstrip('@') or YOUR_USERNAME)
+OWNER_LINK = os.environ.get('OWNER_LINK', '').strip() or f'https://t.me/{OWNER_USERNAME}'
+if not OWNER_LINK.lower().startswith(('http://', 'https://')):
+    OWNER_LINK = 'https://' + OWNER_LINK.lstrip('/')
+OFFICIAL_CHANNEL_URL = os.environ.get('OFFICIAL_CHANNEL_URL', '').strip() or 'https://t.me/U_BOT_CHANNEL'
+BOT_USERNAME = (os.environ.get('BOT_USERNAME', '').strip().lstrip('@') or 'HostingUbot')
+BUTTERFLY_EMOJI_ID = os.environ.get('BUTTERFLY_EMOJI_ID', '').strip()
+GHOST_EMOJI_ID = os.environ.get('GHOST_EMOJI_ID', '').strip()
+START_EFFECT_ID = os.environ.get('START_EFFECT_ID', '').strip()
+WELCOME_VIDEO_FILE = os.environ.get('WELCOME_VIDEO_FILE', 'welcome_video.mp4').strip() or 'welcome_video.mp4'
+
+CARD_DIVIDER = '━' * 18                       # 18 heavy bars, the same width on every phone
+BOX_INNER_W = 16
+BOX_TOP = '┌' + '─' * 16 + '┐'
+BOX_BOT = '└' + '─' * 16 + '┘'
+
+THEME_ROTATE_SEC = 300                        # the auto theme changes every 5 minutes
+THEME_ORDER = ('cyber', 'obsidian', 'gold', 'matrix', 'crimson', 'aurora')
+THEMES = {
+    'cyber': {'name': 'Cyber Neon', 'icon': '⚡', 'accent': '💎', 'bullet': '▸', 'bar_fill': '▰', 'bar_empty': '▱',
+              'btn_map': {'primary': 'primary', 'success': 'success', 'danger': 'danger'}},
+    'obsidian': {'name': 'Obsidian Lux', 'icon': '◆', 'accent': '✦', 'bullet': '▪', 'bar_fill': '■', 'bar_empty': '□',
+                 'btn_map': {'primary': 'primary', 'success': 'success', 'danger': 'danger'}},
+    'gold': {'name': 'Royal Gold', 'icon': '👑', 'accent': '🏆', 'bullet': '◈', 'bar_fill': '◆', 'bar_empty': '◇',
+             'btn_map': {'primary': 'danger', 'success': 'success', 'danger': 'primary'}},
+    'matrix': {'name': 'Matrix Dark', 'icon': '🟢', 'accent': '💻', 'bullet': '›', 'bar_fill': '█', 'bar_empty': '░',
+               'btn_map': {'primary': 'success', 'success': 'primary', 'danger': 'danger'}},
+    'crimson': {'name': 'Crimson Lux', 'icon': '🔥', 'accent': '🎯', 'bullet': '•', 'bar_fill': '▓', 'bar_empty': '░',
+                'btn_map': {'primary': 'danger', 'success': 'success', 'danger': 'primary'}},
+    'aurora': {'name': 'Aurora Glass', 'icon': '🌌', 'accent': '✨', 'bullet': '∘', 'bar_fill': '●', 'bar_empty': '○',
+               'btn_map': {'primary': 'primary', 'success': 'danger', 'danger': 'success'}},
+}
+
+# Custom emoji slots: (Unicode fallback, primary custom emoji id, backup ids). Ids come from the design spec; the
+# butterfly and ghost ids come from the environment. Unknown or rejected ids fall back to the Unicode emoji.
+PREMIUM_EMOJIS = {
+    'file': ('🛍️', '6127556805284341932', ['6123098620641158379', '6125073094416541263']),
+    'api': ('🔥', '6127408104926618003', ['6123099913426313407', '6127556805284341932']),
+    'coin': ('💵', '6122765232394741645', ['6127241756548279420', '6122842159553979271']),
+    'inr': ('💵', '6122765232394741645', ['6122801172681073933', '6125167055416075604']),
+    'wallet': ('👛', '6122801172681073933', ['6125167055416075604', '6122765232394741645']),
+    'deposit': ('💳', '6122801172681073933', ['6125167055416075604', '6123024648419420377']),
+    'bill': ('🧾', '6122943701170791354', ['6125073094416541263', '6125398494023788204']),
+    'txn': ('📜', '6122943701170791354', ['6125057572404733774', '6125073094416541263']),
+    'gems': ('💎', '6123042073101741223', ['6125011315606955720', '6123024648419420377']),
+    'refer': ('🤝', '6122757364014653775', ['6127363793749025425', '6122666053009942166']),
+    'gift': ('🎁', '6120731479480738677', ['6127402212231489349', '6124982784139208038']),
+    'redeem': ('🎟️', '6127709925163410520', ['6122946651813325103', '6127682772380165699']),
+    'promo': ('🏷️', '6127709925163410520', ['6127682772380165699', '6122946651813325103']),
+    'spin': ('🎰', '6120674558279165020', ['6082656912229278661', '6122941510737471457']),
+    'tasks': ('🎮', '6120782619656332725', ['6127649039707022127', '6125143716563788214']),
+    'trophy': ('🏆', '6120754337296688030', ['6122650389264213386', '6125057572404733774']),
+    'request': ('📩', '6123168280715732209', ['6125427004016699287', '6127338509276553080']),
+    'support': ('🎫', '6127338509276553080', ['6123029295574035090', '6123168280715732209']),
+    'lang': ('🌐', '6122979053046604079', ['6127665523791505170', '6125207922029897447']),
+    'owner': ('👑', '6125251026321679135', ['6082362225933164664', '6120754337296688030']),
+    'channel': ('📢', '6127692229898150872', ['6120445421773923668', '6122872215735119665']),
+    'admin': ('⚙️', '6127401933058613992', ['6122846613435066937', '6127236576817717882']),
+    'settings': ('⚙️', '6127401933058613992', ['6122846613435066937', '6127236576817717882']),
+    'orders': ('📦', '6125398494023788204', ['6125073094416541263', '6122943701170791354']),
+    'search': ('🔍', '6125422180768425836', ['6123070505785238112', '6122943701170791354']),
+    'wishlist': ('❤️', '6127676540382619250', ['6082247923968517749', '6122941510737471457']),
+    'cart': ('🛒', '6127216244442538254', ['6127432981377197881', '6127556805284341932']),
+    'bolt': ('⚡', '6127682772380165699', ['6123169479011607305', '6127584580837842797']),
+    'verify': ('🛡️', '6125452911259426583', ['6127337620218323363', '6120690909219660044']),
+    'theme': ('🎨', '6122941510737471457', ['6082254877520570633', '6082580375912064368']),
+    'star': ('⭐', '6082580375912064368', ['6125356626682588258', '6122941510737471457']),
+    'back': ('⬅️', '6122755968150283212', ['6127303771581064897', '6124996674063442870']),
+    'next': ('➡️', '6127702812697569822', ['6122957595389997200', '6125352894356005366']),
+    'home': ('🏠', '6123098620641158379', ['6125223250768175513', '6127556805284341932']),
+    'check': ('✅', '6120690909219660044', ['6127627985777336626', '6123153368589281919']),
+    'cancel': ('❌', '6127610638404428853', ['6124925854347698021', '6127336954498393328']),
+    'mute': ('🚫', '6124925854347698021', ['6127610638404428853', '6127336954498393328']),
+    'copy': ('📋', '6122943701170791354', ['6122784392243850202', '6125073094416541263']),
+    'demo': ('🤖', '6127662427120084666', ['6082608061271252936', '6125352894356005366']),
+    'leak': ('🕵️', '6122732740967146866', ['6125053049804171236', '6125422180768425836']),
+    'fire': ('🔥', '6123099913426313407', ['6127408104926618003', '6123076338350826104']),
+    'timer': ('⏳', '6124950159567628291', ['6122768350540999290', '6125053049804171236']),
+    'qr': ('📱', '6120626162587674656', ['6122801172681073933', '6125167055416075604']),
+    'edit': ('🛠️', '6125363455680587058', ['6122710312647928048', '6122846613435066937']),
+    'users': ('👥', '6122666053009942166', ['6123070505785238112', '6127173715676374717']),
+    'stats': ('📊', '6125057572404733774', ['6122759687591962858', '6122989502702036501']),
+    'share': ('🔗', '6122757364014653775', ['6122943701170791354', '6127363793749025425']),
+    'key': ('🔑', '6127709925163410520', ['6122946651813325103', '6127682772380165699']),
+    'sig': ('✍️', '6125363455680587058', ['6122943701170791354', '6125251026321679135']),
+    'photo': ('📸', '6120626162587674656', ['6125452911259426583', '6122801172681073933']),
+    'kbd': ('⌨️', '6122943701170791354', ['6125363455680587058', '6127401933058613992']),
+    'paste': ('📋', '6122943701170791354', ['6122784392243850202', '6125073094416541263']),
+    'bank': ('🏦', '6122801172681073933', ['6125167055416075604', '6122765232394741645']),
+    'statement': ('📘', '6122943701170791354', ['6125057572404733774', '6125073094416541263']),
+    'video': ('🎬', '6120626162587674656', ['6127692229898150872', '6125452911259426583']),
+    'apk': ('🤖', '6127662427120084666', ['6127556805284341932', '6125073094416541263']),
+    'web': ('🌐', '6122979053046604079', ['6127665523791505170', '6125207922029897447']),
+    'butterfly': ('🦋', BUTTERFLY_EMOJI_ID, []),
+    'ghost': ('👻', GHOST_EMOJI_ID, []),
+    'member': ('👑', '6125251026321679135', ['6082362225933164664', '6120754337296688030']),
+    'claim': ('🎁', '6120731479480738677', ['6127402212231489349', '6124982784139208038']),
+    'chat': ('💬', '6127338509276553080', ['6123029295574035090', '6123168280715732209']),
+}
+
+
+
+_V33_STATE = {'emoji_ok': True, 'style_ok': True, 'valid_emoji': None}   # valid_emoji None = not checked (yet)
+_V33_STATE_LOCK = threading.Lock()
+_V33_EMOJI_FALLBACK = {cid: fb for fb, cid, _backs in PREMIUM_EMOJIS.values() if cid}
+
+
+# ---- Small caps, cards and the small pieces of text ------------------------------------------------------------------
+_SC_MAP = dict(zip('abcdefghijklmnopqrstuvwxyz', 'ᴀʙᴄᴅᴇꜰɢʜɪᴊᴋʟᴍɴᴏᴘǫʀꜱᴛᴜᴠᴡxʏᴢ'))
+# Tags, <code>...</code> blocks and HTML entities (&amp; &#x27;) are left exactly as they are.
+_SC_SKIP_RE = re.compile(r'(<code[^>]*>.*?</code>|<[^>]+>|&#?[A-Za-z0-9]+;)', re.S | re.I)
+
+
+def _sc_plain(part):
+    return ''.join(_SC_MAP.get(ch, ch) for ch in part)
+
+
+def sc(text):
+    """Small caps for lowercase letters only. HTML tags, <code> blocks and entities pass through untouched."""
+    s = str(text)
+    out, last = [], 0
+    for m in _SC_SKIP_RE.finditer(s):
+        out.append(_sc_plain(s[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(_sc_plain(s[last:]))
+    return ''.join(out)
+
+
+def norm_btn_name(text, max_len=12):
+    """Short, tidy label: single spaces, title case, cut with an ellipsis when it is too long."""
+    t = ' '.join(str(text).split()).title()
+    if len(t) > max_len:
+        t = t[:max(1, max_len - 1)].rstrip() + '…'
+    return t
+
+
+def strip_tg_emoji(text):
+    """<tg-emoji emoji-id="...">X</tg-emoji> becomes X (the plain fallback character)."""
+    return re.sub(r'<tg-emoji\b[^>]*>(.*?)</tg-emoji>', r'\1', str(text), flags=re.S)
+
+
+def _v33_strip_lead_emoji(label):
+    return re.sub(r'^[\W_]+', '', str(label)).strip() or str(label)
+
+
+def v33_is_admin(uid):
+    return uid is not None and (uid == OWNER_ID or uid in admin_ids)
+
+
+def format_card(header, subtitle='', body_lines=None, footer='', expandable_text='', user_id=None):
+    """One card: a quoted block with a small-caps header, a heavy divider, the lines and a theme footer.
+    header and footer are plain text (escaped here). subtitle and body lines are HTML that the caller has escaped."""
+    th = v33_theme(user_id)
+    head = html_escape(str(header)).strip()
+    if head[:1].isalnum():
+        head = f"{th['accent']} {head}"
+    parts = [f"<b>{sc(head)}</b>", CARD_DIVIDER]
+    if subtitle:
+        parts.append(str(subtitle))
+    for line in body_lines or []:
+        if line not in (None, ''):
+            parts.append(str(line))
+    if footer:
+        parts.append('')
+        parts.append(f"{th['icon']} <b>{sc(html_escape(str(footer)))}</b>")
+    card = '<blockquote>' + '\n'.join(parts) + '</blockquote>'
+    if expandable_text:
+        # An expandable quote cannot sit inside another quote in Telegram, so it follows the card.
+        card += f"\n<blockquote expandable>{expandable_text}</blockquote>"
+    return card
+
+
+def progress_bar(current, total=10, width=8, user_id=None):
+    th = v33_theme(user_id)
+    try:
+        ratio = max(0.0, min(1.0, float(current) / float(total))) if total else 0.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        ratio = 0.0
+    filled = int(round(ratio * width))
+    return f"{th['bar_fill'] * filled}{th['bar_empty'] * (width - filled)} {int(round(ratio * 100))}%"
+
+
+def step_indicator(step, total=2):
+    dots = ' '.join('●' if i < step else '○' for i in range(total))
+    return f"<code>STEP {step}/{total}</code>  {dots}"
+
+
+def masked_ac(user_id):
+    """Account number shown as masked digits: '•••• •••• 1234' (last four of the user id)."""
+    digits = re.sub(r'\D', '', str(user_id))
+    return f"•••• •••• {digits[-4:] if digits else '0000'}"
+
+
+# ---- Themes: auto rotation every 5 minutes, per-user choice, admin default -------------------------------------------
+_V33_PREFS = {}
+_V33_PREFS_READY = [False]
+
+
+def _v33_prefs_load():
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            rows = conn.execute('SELECT key, value FROM ui_prefs').fetchall()
+        finally:
+            conn.close()
+    _V33_PREFS.clear()
+    _V33_PREFS.update({k: v for k, v in rows})
+    _V33_PREFS_READY[0] = True
+
+
+def v33_pref(key):
+    if not _V33_PREFS_READY[0]:
+        try:
+            _v33_prefs_load()
+        except Exception as e:
+            logger.warning("Theme settings could not be read (%s); using auto rotation", type(e).__name__)
+            return None
+    return _V33_PREFS.get(key)
+
+
+def v33_set_pref(key, value):
+    """value None removes the choice."""
+    with DB_LOCK:
+        conn = db_connect()
+        try:
+            if value is None:
+                conn.execute('DELETE FROM ui_prefs WHERE key = ?', (key,))
+            else:
+                conn.execute('INSERT OR REPLACE INTO ui_prefs (key, value) VALUES (?, ?)', (key, value))
+            conn.commit()
+        finally:
+            conn.close()
+    if value is None:
+        _V33_PREFS.pop(key, None)
+    else:
+        _V33_PREFS[key] = value
+
+
+def v33_auto_theme(now=None):
+    """Stateless rotation: the same theme for everyone in the same 5-minute window, no timer needed."""
+    t = time.time() if now is None else now
+    return THEME_ORDER[int(t // THEME_ROTATE_SEC) % len(THEME_ORDER)]
+
+
+def v33_theme_key(uid=None):
+    """Per-user choice first ('auto' = rotate), then the admin's global choice, then auto rotation."""
+    if uid is None:
+        uid = getattr(_ACTOR, 'uid', None)
+    try:
+        if uid is not None:
+            mine = v33_pref('user:%s' % uid)
+            if mine in THEMES:
+                return mine
+            if mine == 'auto':
+                return v33_auto_theme()
+        glob = v33_pref('global')
+        if glob in THEMES:
+            return glob
+    except Exception:
+        pass
+    return v33_auto_theme()
+
+
+def v33_theme(uid=None):
+    return THEMES[v33_theme_key(uid)]
+
+
+def v33_map_style(style, uid=None):
+    """Colour name for a button, as the active theme wants it."""
+    if style is None:
+        return None
+    return v33_theme(uid)['btn_map'].get(style, style)
+
+
+# ---- Coloured and emoji buttons with the 3-step fallback --------------------------------------------------------------
+def v33_emoji_usable(cid):
+    if not cid or not _V33_STATE['emoji_ok']:
+        return False
+    valid = _V33_STATE['valid_emoji']
+    return valid is None or cid in valid
+
+
+def _v33_pick_emoji(cid, backups):
+    for c in [cid] + list(backups or []):
+        if v33_emoji_usable(c):
+            return c
+    return None
+
+
+def make_btn(text, style='primary', callback_data=None, url=None, copy_text=None, emoji_slot=None,
+             raw_style=False, raw_text=False):
+    """Inline button: colour from the theme (or raw_style), small-caps label (or raw_text), a custom emoji from the
+    PREMIUM_EMOJIS slot when Telegram accepts it. When it does not, the Unicode emoji is put in the label."""
+    eff = style if raw_style else v33_map_style(style)
+    if not _V33_STATE['style_ok']:
+        eff = None
+    label = str(text)
+    fb, cid = '', None
+    if emoji_slot and emoji_slot in PREMIUM_EMOJIS:
+        fb, primary, backups = PREMIUM_EMOJIS[emoji_slot]
+        label = _v33_strip_lead_emoji(label)
+        cid = _v33_pick_emoji(primary or '', backups)
+    if not raw_text:
+        label = sc(label)
+    if not cid and fb:
+        label = f"{fb} {label}"
+    kwargs = {'text': label}
+    if callback_data is not None:
+        kwargs['callback_data'] = callback_data
+    elif url:
+        kwargs['url'] = url
+    elif copy_text:
+        kwargs['copy_text'] = types.CopyTextButton(text=str(copy_text))
+    if eff:
+        kwargs['style'] = eff
+    if cid:
+        kwargs['icon_custom_emoji_id'] = cid
+    try:
+        return types.InlineKeyboardButton(**kwargs)
+    except TypeError:
+        kwargs.pop('style', None)
+        kwargs.pop('icon_custom_emoji_id', None)
+        return types.InlineKeyboardButton(**kwargs)
+
+
+def _v33_markup_obj(markup):
+    try:
+        if isinstance(markup, str):
+            markup = json.loads(markup)
+        if isinstance(markup, dict):
+            return json.loads(json.dumps(markup))
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _v33_buttons(markup_obj):
+    for key in ('inline_keyboard', 'keyboard'):
+        for row in markup_obj.get(key) or []:
+            for btn in row or []:
+                if isinstance(btn, dict):
+                    yield btn
+
+
+def _v33_has_premium(markup_obj):
+    return any('style' in b or 'icon_custom_emoji_id' in b for b in _v33_buttons(markup_obj))
+
+
+def _v33_strip_markup(markup_obj, level):
+    """level 2: drop the custom emoji (keep the colour); level 3: drop colour and custom emoji.
+    A dropped custom emoji is replaced by its Unicode fallback at the start of the label."""
+    out = json.loads(json.dumps(markup_obj))
+    has_icon = False
+    for btn in _v33_buttons(out):
+        cid = btn.pop('icon_custom_emoji_id', None)
+        if cid:
+            has_icon = True
+            fb = _V33_EMOJI_FALLBACK.get(cid, '')
+            if fb and isinstance(btn.get('text'), str):
+                btn['text'] = f"{fb} {btn['text']}"
+        if level >= 3:
+            btn.pop('style', None)
+    if level == 2 and not has_icon:
+        return None                                       # nothing to drop at this step
+    return out
+
+
+_V33_ORIG_REQUEST = telebot.apihelper._make_request
+
+
+def _v33_make_request(token, method_name, method='get', params=None, files=None):
+    """Same call as before. Only when Telegram refuses a message with coloured or custom-emoji buttons, it is sent
+    again with the custom emoji removed (tier 2), then with colour removed too (tier 3). Once Telegram has refused
+    a kind of button, that kind is left out of later messages straight away."""
+    if params and 'reply_markup' in params and (not _V33_STATE['emoji_ok'] or not _V33_STATE['style_ok']):
+        mo0 = _v33_markup_obj(params.get('reply_markup'))
+        if mo0 is not None and _v33_has_premium(mo0):
+            stripped0 = _v33_strip_markup(mo0, 3 if not _V33_STATE['style_ok'] else 2)
+            if stripped0 is not None:
+                params = dict(params)
+                params['reply_markup'] = json.dumps(stripped0)
+    try:
+        return _V33_ORIG_REQUEST(token, method_name, method=method, params=params, files=files)
+    except telebot.apihelper.ApiTelegramException as exc:
+        if not params or 'reply_markup' not in params or getattr(exc, 'error_code', None) != 400:
+            raise
+        if 'not modified' in str(getattr(exc, 'description', '')).lower():
+            raise
+        mo = _v33_markup_obj(params.get('reply_markup'))
+        if mo is None or not _v33_has_premium(mo):
+            raise
+        last = exc
+        for level in (2, 3):
+            stripped = _v33_strip_markup(mo, level)
+            if stripped is None:
+                continue
+            p2 = dict(params)
+            p2['reply_markup'] = json.dumps(stripped)
+            try:
+                result = _V33_ORIG_REQUEST(token, method_name, method=method, params=p2, files=files)
+            except telebot.apihelper.ApiTelegramException as exc2:
+                last = exc2
+                continue
+            with _V33_STATE_LOCK:
+                _V33_STATE['emoji_ok'] = False
+                if level >= 3:
+                    _V33_STATE['style_ok'] = False
+            logger.warning("Telegram refused coloured/emoji buttons; plain fallback is used from now on (tier %s)", level)
+            return result
+        raise last
+
+
+if not getattr(telebot.apihelper, '_v33_wrapped', False):
+    telebot.apihelper._make_request = _v33_make_request
+    telebot.apihelper._v33_wrapped = True
+
+
+def v33_validate_custom_emojis(timeout=(3, 5)):
+    """Startup check of every custom emoji id (getCustomEmojiStickers). Runs in a background thread. A failed check
+    keeps the ids and relies on the fallback tiers; a reply that lists none of them turns custom emoji off."""
+    ids = set()
+    for _fb, primary, backups in PREMIUM_EMOJIS.values():
+        for c in [primary] + list(backups or []):
+            if c and c.isdigit():
+                ids.add(c)
+    ids = sorted(ids)
+    if not ids:
+        _V33_STATE['valid_emoji'] = set()
+        return set()
+    valid = set()
+    try:
+        for i in range(0, len(ids), 200):
+            r = requests.post(f'https://api.telegram.org/bot{BOT_TOKEN}/getCustomEmojiStickers',
+                              json={'custom_emoji_ids': ids[i:i + 200]}, timeout=timeout)
+            data = r.json()
+            if not data.get('ok'):
+                logger.warning("Custom emoji check: Telegram answered with code %s; fallback emoji stay in use", data.get('error_code'))
+                return None
+            for s in data.get('result') or []:
+                if s.get('custom_emoji_id'):
+                    valid.add(str(s['custom_emoji_id']))
+    except Exception as e:
+        logger.warning("Custom emoji check skipped (%s); fallback emoji are used if Telegram refuses them", type(e).__name__)
+        return None
+    _V33_STATE['valid_emoji'] = valid
+    logger.info("Custom emoji check: %s of %s ids accepted", len(valid), len(ids))
+    return valid
+
+
+def safe_answer(call_id, text=None, alert=False):
+    """Answer a callback so the button never hangs. Never raises."""
+    try:
+        bot.answer_callback_query(call_id, text=text, show_alert=alert)
+    except Exception:
+        pass
+
+
+# ---- Dashboard card --------------------------------------------------------------------------------------------------
+def v33_dashboard_text(user_name, user_id, user_status, days_left, current_files, file_limit, live, back=False):
+    th = v33_theme(user_id)
+    hour = datetime.now().hour
+    hello = 'Good morning' if 5 <= hour < 12 else ('Good afternoon' if 12 <= hour < 17 else ('Good evening' if 17 <= hour < 22 else 'Hello'))
+    if back:
+        hello = 'Welcome back'
+    lines = [
+        f"👋 {sc(hello)}, <b>{html_escape(str(user_name))}</b>!",
+        f"{th['icon']} <b>{sc('Profile')}</b> · <code>{html_escape(str(user_status))}</code>",
+        f"🏦 <code>A/C: {masked_ac(user_id)}</code> · 🆔 <code>{user_id}</code>",
+    ]
+    if days_left is not None:
+        lines.append(f"⏳ Days left: <b>{days_left}</b>")
+    limit_txt = 'unlimited' if (file_limit == float('inf')) else str(file_limit)
+    lines.append(f"🏦 <b>{sc('Hosting')}</b>")
+    lines.append(f"{th['bullet']} Files: <b>{current_files}</b> / {html_escape(limit_txt)}  {progress_bar(current_files, file_limit if file_limit != float('inf') else 0, 8, user_id)}")
+    lines.append(f"{th['bullet']} Running now: <b>{live}</b> {'script' if live == 1 else 'scripts'}")
+    lines.append("<i>Deploy .py, .js and .zip projects · start, stop, logs in one tap</i>")
+    return format_card(BOT_TITLE, body_lines=lines, footer=f"Powered by {POWERED_BY}", user_id=user_id)
+
+
+def _v33_need_help_text(uid):
+    return format_card('NEED HELP?', body_lines=['Ye message kisi button se match nahi hua.',
+                                                 'Neeche se Owner ko message karo ya Home kholo.'],
+                       footer=POWERED_BY, user_id=uid)
+
+
+def _v33_need_help_markup():
+    markup = types.InlineKeyboardMarkup()
+    markup.row(make_btn('Live Chat Owner', style='primary', url=OWNER_LINK, emoji_slot='owner'))
+    markup.row(make_btn('Open Home', style='success', callback_data='back_to_main', emoji_slot='home'))
+    return markup
+
+
+def v33_send_need_help(message):
+    try:
+        bot.send_message(message.chat.id, _v33_need_help_text(message.from_user.id),
+                         reply_markup=_v33_need_help_markup(), parse_mode='HTML')
+    except Exception as e:
+        logger.error("NEED HELP card could not be sent (%s)", type(e).__name__)
+
+
+# ---- Theme settings screens (user and admin) -------------------------------------------------------------------------
+def _v33_theme_view(uid, admin):
+    if admin:
+        glob = v33_pref('global')
+        current = THEMES[glob]['name'] if glob in THEMES else 'Auto Rotate'
+        text = format_card('Global Theme', body_lines=[f"Current: <b>{html_escape(current)}</b>",
+                                                        'Sabhi users par ye theme lagega, jab tak user apni choice na rakhe.',
+                                                        f"Auto: har {THEME_ROTATE_SEC // 60} minute me badalta hai."],
+                           footer=POWERED_BY, user_id=uid)
+        prefix, chosen = 'v33_gset:', glob if glob in THEMES else 'auto'
+    else:
+        mine = v33_pref('user:%s' % uid)
+        if mine in THEMES:
+            current = THEMES[mine]['name']
+        elif mine == 'auto':
+            current = 'Auto Rotate'
+        else:
+            current = 'Admin default' if v33_pref('global') in THEMES else 'Auto Rotate'
+        text = format_card('Theme', body_lines=[f"Current: <b>{html_escape(current)}</b>",
+                                                 f"Auto: har {THEME_ROTATE_SEC // 60} minute me badalta hai.",
+                                                 'Kisi bhi theme ko chuno ya Auto Rotate rakho.'],
+                           footer=POWERED_BY, user_id=uid)
+        prefix, chosen = 'v33_set:', mine if (mine in THEMES or mine == 'auto') else None
+    markup = types.InlineKeyboardMarkup()
+    for i in range(0, len(THEME_ORDER), 2):
+        row = []
+        for key in THEME_ORDER[i:i + 2]:
+            label = THEMES[key]['name'] + (' ✓' if chosen == key else '')
+            row.append(make_btn(label, style='primary', callback_data=prefix + key, emoji_slot='theme'))
+        markup.row(*row)
+    auto_label = 'Auto Rotate' + (' ✓' if chosen == 'auto' else '')
+    markup.row(make_btn(auto_label, style='success', callback_data=prefix + 'auto', emoji_slot='bolt'))
+    if not admin:
+        markup.row(make_btn('Admin Default', style='primary', callback_data='v33_set:none'))
+    markup.row(make_btn('Back', style='danger', callback_data='back_to_main', emoji_slot='back'))
+    return text, markup
+
+
+def _v33_show_theme(call, admin, note=None):
+    uid = call.from_user.id
+    text, markup = _v33_theme_view(uid, admin)
+    if note:
+        safe_answer(call.id, note)
+    else:
+        safe_answer(call.id)
+    try:
+        bot.edit_message_text(text, call.message.chat.id, call.message.message_id, parse_mode='HTML', reply_markup=markup)
+    except Exception:
+        try:
+            bot.send_message(call.message.chat.id, text, parse_mode='HTML', reply_markup=markup)
+        except Exception as e:
+            logger.error("Theme screen could not be shown (%s)", type(e).__name__)
+
+
+def _v33_callback(call):
+    data = call.data or ''
+    uid = call.from_user.id
+    if data == 'v33_theme':
+        return _v33_show_theme(call, admin=False)
+    if data == 'v33_admin_theme':
+        if not v33_is_admin(uid):
+            return safe_answer(call.id, 'Ye sirf admin ke liye hai.', alert=True)
+        return _v33_show_theme(call, admin=True)
+    if data.startswith('v33_set:'):
+        key = data.split(':', 1)[1]
+        if key == 'none':
+            v33_set_pref('user:%s' % uid, None)
+        elif key in THEMES or key == 'auto':
+            v33_set_pref('user:%s' % uid, key)
+        else:
+            return safe_answer(call.id)
+        return _v33_show_theme(call, admin=False, note='Theme saved')
+    if data.startswith('v33_gset:'):
+        if not v33_is_admin(uid):
+            return safe_answer(call.id, 'Ye sirf admin ke liye hai.', alert=True)
+        key = data.split(':', 1)[1]
+        if key == 'auto':
+            v33_set_pref('global', None)
+        elif key in THEMES:
+            v33_set_pref('global', key)
+        else:
+            return safe_answer(call.id)
+        return _v33_show_theme(call, admin=True, note='Global theme saved')
+    safe_answer(call.id)
+
+
+# ---- /start animation (runs in its own thread, never in the handler) -------------------------------------------------
+_V33_TL = threading.local()
+
+
+def _v33_reaction(chat_id, message_id, candidates):
+    for kind, value in candidates:
+        if not value:
+            continue
+        try:
+            rt = types.ReactionTypeCustomEmoji(value) if kind == 'custom' else types.ReactionTypeEmoji(value)
+            bot.set_message_reaction(chat_id, message_id, [rt])
+            return True
+        except Exception:
+            continue
+    return False
+
+
+def _v33_clear_reaction_later(chat_id, message_id, delay=3.2):
+    def _clear():
+        try:
+            bot.set_message_reaction(chat_id, message_id, [])
+        except Exception:
+            pass
+    t = threading.Timer(delay, _clear)
+    t.daemon = True
+    t.start()
+
+
+def _v33_edit_or_send(chat_id, msg_id, text):
+    try:
+        if msg_id is None:
+            return bot.send_message(chat_id, text, parse_mode='HTML')
+        bot.edit_message_text(text, chat_id, msg_id, parse_mode='HTML')
+        return None
+    except Exception:
+        return None
+
+
+def _v33_start_sequence(message):
+    chat_id, uid, mid = message.chat.id, message.from_user.id, message.message_id
+    animate = not is_user_banned(uid)
+    try:
+        if animate:
+            ghost = [('custom', GHOST_EMOJI_ID), ('emoji', '👻'), ('emoji', '⚡'), ('emoji', '🔥')]
+            if _v33_reaction(chat_id, mid, ghost):
+                _v33_clear_reaction_later(chat_id, mid)
+            flash = bot.send_message(chat_id, '🦋  ✦  🦋', reply_markup=types.ReplyKeyboardRemove())
+            time.sleep(0.30)
+            try:
+                bot.delete_message(chat_id, flash.message_id)
+            except Exception:
+                pass
+            intro = bot.send_message(chat_id, f"•    🦋    ✦\n<i>Awakening {html_escape(BOT_TITLE)}…</i>", parse_mode='HTML')
+            time.sleep(0.22)
+            try:
+                bot.edit_message_text(f"  ✦   🦋   ✦\n<i>Starting Hosting Engine…</i>", chat_id, intro.message_id, parse_mode='HTML')
+            except Exception:
+                pass
+            time.sleep(0.20)
+            try:
+                bot.edit_message_text(f"✨  🦋  ✨\n<i>Loading Dashboard…</i>", chat_id, intro.message_id, parse_mode='HTML')
+            except Exception:
+                pass
+            time.sleep(0.18)
+            try:
+                bot.delete_message(chat_id, intro.message_id)
+            except Exception:
+                pass
+        video = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(WELCOME_VIDEO_FILE))
+        if animate and os.path.isfile(video):
+            try:
+                with open(video, 'rb') as fh:
+                    bot.send_video(chat_id, fh, supports_streaming=True)
+            except Exception as e:
+                logger.warning("Welcome video not sent (%s)", type(e).__name__)
+        _V33_TL.effect = START_EFFECT_ID or None
+        try:
+            sent = _logic_send_welcome(message)
+        finally:
+            _V33_TL.effect = None
+        if animate and sent is not None:
+            if _v33_reaction(chat_id, sent.message_id, [('custom', BUTTERFLY_EMOJI_ID), ('emoji', '🕊'), ('emoji', '⚡'), ('emoji', '🎉')]):
+                _v33_clear_reaction_later(chat_id, sent.message_id)
+    except Exception as e:
+        logger.error("Start sequence stopped early (%s)", type(e).__name__, exc_info=True)
+
+
+def v33_start_async(message):
+    """Called by /start: returns at once. The thread keeps the animation and the dashboard off the handler."""
+    t = threading.Thread(target=_v33_start_sequence, args=(message,), daemon=True, name='v33-start')
+    t.start()
+
+
+def _v33_extra_send_kwargs():
+    eff = getattr(_V33_TL, 'effect', None)
+    return {'message_effect_id': eff} if eff else {}
+
+
+# ---- Status page (Flask /) -----------------------------------------------------------------------------------------------
+def v33_status_html():
+    uptime = max(0, int(time.time() - HOST_START_TIME))
+    h, rem = divmod(uptime, 3600)
+    m, s = divmod(rem, 60)
+    users = len(active_users)
+    hosted = sum(len(v or []) for v in list(user_files.values()))
+    running = sum(1 for v in list(bot_scripts.values()) if v)
+    owner_name = html_escape(OWNER_NAME)
+    title = html_escape(BOT_TITLE)
+    powered = html_escape(POWERED_BY)
+    bot_link = f'https://t.me/{html_escape(BOT_USERNAME)}' if BOT_USERNAME else html_escape(OFFICIAL_CHANNEL_URL)
+    ubar = min(100, int(uptime % 86400 / 864))
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{title}</title>
+<style>
+*{{box-sizing:border-box}}body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+font-family:-apple-system,Segoe UI,Roboto,sans-serif;color:#f5f8ff;
+background:radial-gradient(circle at 50% 0%,#142038 0%,#080c16 70%) fixed}}
+.card{{width:min(92vw,460px);padding:28px 24px;border-radius:26px;background:rgba(16,23,38,.88);
+border:1px solid rgba(56,189,248,.22);box-shadow:0 20px 60px rgba(0,0,0,.45);backdrop-filter:blur(10px)}}
+.badge{{display:inline-block;padding:6px 14px;border-radius:999px;font-size:12px;letter-spacing:.12em;font-weight:700;
+color:#10d995;background:rgba(16,217,149,.12);border:1px solid rgba(16,217,149,.45);animation:pulse 2s infinite}}
+@keyframes pulse{{0%,100%{{box-shadow:0 0 0 0 rgba(16,217,149,.35)}}50%{{box-shadow:0 0 0 8px rgba(16,217,149,0)}}}}
+h1{{margin:16px 0 4px;font-size:26px}}.muted{{color:#94a3b8;font-size:14px}}
+.owner{{margin:14px 0;padding:12px 14px;border-radius:14px;background:rgba(245,189,65,.08);color:#f5bd41;font-size:14px}}
+.bar{{height:8px;border-radius:99px;background:rgba(148,163,184,.18);overflow:hidden;margin-top:8px}}
+.bar i{{display:block;height:100%;width:{ubar}%;background:linear-gradient(90deg,#10d995,#0ea5e9)}}
+.grid{{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:16px 0}}
+.tile{{padding:14px;border-radius:16px;background:rgba(24,34,54,.9);border:1px solid rgba(42,56,84,.9)}}
+.tile b{{display:block;font-size:22px}}.tile span{{font-size:12px;color:#94a3b8;letter-spacing:.08em;text-transform:uppercase}}
+.btn{{display:block;text-align:center;text-decoration:none;padding:13px;border-radius:14px;font-weight:700;margin-top:10px}}
+.primary{{background:linear-gradient(90deg,#10d995,#0ea5e9);color:#04111a}}
+.outline{{border:1px solid rgba(56,189,248,.5);color:#7dd3fc}}
+.foot{{margin-top:18px;text-align:center;font-size:12px;color:#64748b}}
+</style></head><body><main class="card">
+<span class="badge">LIVE &amp; HOSTED</span>
+<h1>{title}</h1><div class="muted">Premium Python and JavaScript hosting, 24/7</div>
+<div class="owner">Owner: <b>{owner_name}</b><div class="muted" style="color:#cbd5e1">Uptime {h}h {m}m {s}s</div>
+<div class="bar"><i></i></div></div>
+<div class="grid">
+<div class="tile"><b>{users}</b><span>Users</span></div>
+<div class="tile"><b>{hosted}</b><span>Hosted files</span></div>
+<div class="tile"><b>{running}</b><span>Running</span></div>
+<div class="tile"><b>{BOT_VERSION}</b><span>Version</span></div>
+</div>
+<a class="btn primary" href="{bot_link}">Open Bot in Telegram</a>
+<a class="btn outline" href="{html_escape(OFFICIAL_CHANNEL_URL)}">Official Channel</a>
+<div class="foot">Powered by {powered}</div>
+</main></body></html>"""
+
+
+def _v33_send_dashboard(chat_id, text, markup):
+    """The dashboard card. With a /start effect set, it is tried with that effect first, then without it."""
+    eff = getattr(_V33_TL, 'effect', None)
+    if eff:
+        try:
+            return bot.send_message(chat_id, text, reply_markup=markup, parse_mode='HTML', message_effect_id=eff)
+        except telebot.apihelper.ApiTelegramException:
+            pass
+    return bot.send_message(chat_id, text, reply_markup=markup, parse_mode='HTML')
+
+
+def _v33_route(call):
+    """Entry point for every v33_ button. Never raises, so a theme button cannot break the handler."""
+    try:
+        _v33_callback(call)
+    except Exception as e:
+        logger.error("Theme button could not be handled (%s)", type(e).__name__)
+        safe_answer(getattr(call, 'id', None))
 
 
 # ---- Premium look: styled letters for titles and labels (one switch) -----------------------------------------------
@@ -2126,7 +2890,7 @@ def _nav_style_for(label, styles):
     if not NAV_STYLE_ENABLED:
         return None
     st = (styles or {}).get(label)
-    return st if st in NAV_STYLES else NAV_FALLBACK_STYLE      # the single fallback: no plain buttons
+    return v33_map_style(st) if st in NAV_STYLES else NAV_FALLBACK_STYLE      # the single fallback: no plain buttons
 
 
 def _nav_make_button(label, style=None):
@@ -2504,10 +3268,7 @@ def _nav_stale(message):
         with NAV_LOCK:
             st['await'] = False                          # nothing is waiting for an answer any more
         st = None
-    if st and st.get('rows'):
-        bot.send_message(chat_id, note, reply_markup=_nav_rows_to_markup(st['rows'], st.get('styles')))
-    else:
-        bot.send_message(chat_id, note, reply_markup=create_main_menu_inline(message.from_user.id))
+    v33_send_need_help(message)     # v33: a compact help card; the welcome is never replayed
 
 
 def _nav_wrap_next_step(callback, owner=None):
@@ -2882,8 +3643,7 @@ def ui_anim(chat_id, title, label='', **kwargs):
 # ---- v29: private-only inbound gate ---------------------------------------------------------------------------------
 # The bot answers ONLY in private chats. Updates from groups, supergroups and channels are dropped before any handler
 # runs: no reply, no "not allowed" note, no ban or security action, no new-user registration and no file download can
-# start from a group. Log cards still go OUT to LOG_GROUP_CHAT through send_group_log (plain send_message), which this
-# gate does not touch. A chat type that cannot be read is allowed through (fail-open); only a known non-private type is dropped.
+# start from a group. v32: the bot sends nothing to any group. A chat type that cannot be read is allowed through (fail-open); only a known non-private type is dropped.
 _INBOUND = threading.local()            # chat type of the update the current handler thread is serving
 _CHAT_UPDATE_ATTRS = ('message', 'edited_message', 'channel_post', 'edited_channel_post', 'my_chat_member',
                       'chat_member', 'chat_join_request', 'callback_query')
@@ -3373,153 +4133,25 @@ bot = SafeTeleBot(BOT_TOKEN, threaded=True, num_threads=TG_WORKERS, skip_pending
                   exception_handler=GlobalErrorHandler())
 
 
-# ---- Group log: joins, uploads, start/stop, bans and security events go to LOG_GROUP_CHAT as a premium card ----------
-# Cards are queued and posted by ONE background thread, paced by LOG_GROUP_GAP_SECONDS, so a slow or failing group
-# never slows a user's request. The queue only holds plain data; the card (HTML, redaction, 4096 cap) and any name
-# lookup happen in that worker thread. Nothing in this block may raise into the bot.
-LOG_GROUP_GAP_SECONDS = 3
-LOG_GROUP_TZ = timezone(timedelta(hours=5, minutes=30))
-LOG_GROUP_BANNER = '⚡ <b>DEMON HOSTING · LIVE LOG</b>'
-# event -> (badge emoji, badge text, accent key for the status dot)
-LOG_GROUP_EVENTS = {
-    'join': ('🎉', 'NEW USER', '🎉'),
-    'upload': ('📦', 'FILE HOSTED', 'ℹ'),
-    'start': ('🚀', 'BOT STARTED', '▶'),
-    'stop': ('🛑', 'BOT STOPPED', '🛑'),
-    'security': ('🚨', 'SECURITY ALERT', '❌'),
-    'ban': ('🔨', 'BAN', '🚫'),
-    'unban': ('✅', 'UNBAN', '✅'),
-}
-_LOG_GROUP_QUEUE = Queue(maxsize=300)
-_LOG_GROUP_LOCK = threading.Lock()
-_LOG_GROUP_THREAD = None
-_LOG_GROUP_NAMES = {}                    # user id -> first name, asked from Telegram once (worker thread only)
-
-
-def _log_group_post(text):
-    """Send one card. A 429 (rate limit) waits the time Telegram asks for and retries once."""
-    try:
-        telebot.TeleBot.send_message(bot, LOG_GROUP_CHAT, text, parse_mode='HTML',
-                                     disable_web_page_preview=True, timeout=15)
-    except Exception as exc:
-        if getattr(exc, 'error_code', None) != 429:
-            raise
-        time.sleep(min(_retry_after_seconds(exc) + 1, 60))
-        telebot.TeleBot.send_message(bot, LOG_GROUP_CHAT, text, parse_mode='HTML',
-                                     disable_web_page_preview=True, timeout=15)
-
-
-def _log_group_name(uid):
-    """First name of a user, for a card that was not given one (e.g. security cards). Asked from Telegram once and
-    remembered. Returns '' on any failure. Only called from the log worker thread, so a slow lookup never blocks a user."""
-    if uid in _LOG_GROUP_NAMES:
-        return _LOG_GROUP_NAMES[uid]
-    name = ''
-    try:
-        chat = telebot.TeleBot.get_chat(bot, uid)
-        name = str(getattr(chat, 'first_name', '') or '')[:64]
-    except Exception as exc:
-        logger.info("Group log: name lookup skipped (%s)", type(exc).__name__)
-    if len(_LOG_GROUP_NAMES) > 2000:
-        _LOG_GROUP_NAMES.clear()
-    _LOG_GROUP_NAMES[uid] = name
-    return name
-
-
-def _log_group_worker():
-    while True:
-        event_type, fields = _LOG_GROUP_QUEUE.get()
+# ---- v32: the bot posts nothing to any group. Ban events reach the OWNER as a private message -------------------------
+def _owner_dm(text):
+    """One private message to the owner (HTML), sent from a thread of its own so no handler or polling thread waits
+    on it. A failure is logged by exception type only."""
+    def _send():
         try:
-            text = _group_log_card(event_type, **fields)
-            _log_group_post(text)
+            bot.send_message(OWNER_ID, text, parse_mode='HTML', disable_web_page_preview=True)
         except Exception as exc:
-            logger.warning("Group log post failed (%s)", type(exc).__name__)
-        finally:
-            _LOG_GROUP_QUEUE.task_done()
-        time.sleep(LOG_GROUP_GAP_SECONDS)
+            logger.warning("Owner DM not sent (%s)", type(exc).__name__)
+    threading.Thread(target=_send, name='owner-dm', daemon=True).start()
 
 
-def _ensure_log_group_worker():
-    global _LOG_GROUP_THREAD
-    with _LOG_GROUP_LOCK:
-        if _LOG_GROUP_THREAD is None or not _LOG_GROUP_THREAD.is_alive():
-            _LOG_GROUP_THREAD = threading.Thread(target=_log_group_worker, name='group-log', daemon=True)
-            _LOG_GROUP_THREAD.start()
-
-
-def _group_log_card(event_type, user_id=None, name=None, username=None, rows=(), note=None):
-    """The premium HTML card: banner, accent divider, event badge, a quote block with the fields (name as a tap-able
-    mention, IDs in monospace, running user count), an expandable note, time in IST and the footer with the version.
-    Every value is escaped and secrets are redacted; the whole card stays under Telegram's 4096 characters."""
-    badge_icon, badge, accent = LOG_GROUP_EVENTS[event_type]
-    uid = None
-    try:
-        uid = int(user_id) if user_id is not None else None
-    except (TypeError, ValueError):
-        uid = None
-    if not name and uid is not None:
-        name = _log_group_name(uid)
-    body = []
-    if uid is not None or name:
-        shown_name = name or 'User'
-        if uid is not None:
-            mention = ui_raw(f'<a href="tg://user?id={uid}">{ui_esc(shown_name)}</a>')
-        else:
-            mention = shown_name
-        body.append(ui_row('👤', 'Name', mention, bold=False))
-    if uid is not None:
-        body.append(ui_row('🆔', 'User ID', str(uid), code=True))
-    if username:
-        body.append(ui_row('🔗', 'Username', '@' + str(username).lstrip('@'), code=True))
-    for row in rows:
-        body.append(ui_row(*row))
-    body.append(ui_row('👥', 'Users on bot', str(len(active_users))))
-    stamp = datetime.now(LOG_GROUP_TZ).strftime('%d %b %Y, %I:%M %p IST')
-    out = [LOG_GROUP_BANNER, ui_divider(accent), f"{badge_icon} <b>{badge}</b>"]
-    out.append('<blockquote>' + '\n'.join(body) + '</blockquote>')
-    if note:
-        out.append(f"<blockquote expandable>{ui_esc(note)}</blockquote>")
-    out.append('')
-    out.append(f"🕒 <i>{stamp}</i>")
-    out.append(f"<i>⚡ Demon Hosting · {BOT_VERSION}</i>")
-    return ui_cap(redact_secrets('\n'.join(out)))
-
-
-def _log_group_enqueue(item):
-    """v30: put one card in the log queue without ever waiting. When the queue is full the OLDEST card is dropped so
-    the newest one is kept. Returns False only if the card could not be queued."""
-    try:
-        _LOG_GROUP_QUEUE.put_nowait(item)
-        return True
-    except Full:
-        pass
-    try:
-        _LOG_GROUP_QUEUE.get_nowait()
-        _LOG_GROUP_QUEUE.task_done()
-    except Empty:
-        pass
-    try:
-        _LOG_GROUP_QUEUE.put_nowait(item)
-        return True
-    except Full:
-        return False
-
-
-# v31: only these cards go to the log group. BOT STARTED / BOT STOPPED are no longer sent there.
-LOG_EVENTS = ('join', 'upload', 'security', 'ban', 'unban')
-
-def send_group_log(event_type, user_id=None, name=None, username=None, rows=(), note=None):
-    """Queue one premium card for the log group. Never raises and never waits: a full queue drops the oldest card.
-    rows: (emoji, label, value) or (emoji, label, value, code=True). Returns False when the log is off or dropped."""
-    try:
-        if not LOG_GROUP_CHAT or event_type not in LOG_GROUP_EVENTS or event_type not in LOG_EVENTS:
-            return False
-        fields = {'user_id': user_id, 'name': name, 'username': username, 'rows': list(rows), 'note': note}
-        _ensure_log_group_worker()
-        return _log_group_enqueue((event_type, fields))
-    except Exception as exc:
-        logger.warning("Group log skipped (%s)", type(exc).__name__)
-        return False
+def _owner_ban_dm(user_id, reason, by_admin_id, duration='Permanent'):
+    """Owner DM for a ban (command, panel or temporary ban)."""
+    _owner_dm("🔨 <b>Ban</b>\n"
+              f"User ID: <code>{user_id}</code>\n"
+              f"Reason: {html_escape(str(reason)[:200])}\n"
+              f"Duration: {html_escape(str(duration))}\n"
+              f"By admin: <code>{by_admin_id}</code>")
 
 
 # --- Command Button Layouts ---
@@ -3556,6 +4188,7 @@ def db_connect():
 def _ensure_extra_tables(c):
     """Tables of the referral system and the scheduled restart. Also run before loading, because a database
     restored from an older backup does not have them yet."""
+    c.execute('CREATE TABLE IF NOT EXISTS ui_prefs (key TEXT PRIMARY KEY, value TEXT)')   # v33: theme choices
     # One row per referred user: a person can only ever be referred once, so the same user cannot be counted twice.
     c.execute('''CREATE TABLE IF NOT EXISTS referrals
                  (referred_id INTEGER PRIMARY KEY, referrer_id INTEGER, created_at TEXT)''')
@@ -4295,12 +4928,6 @@ def security_incident(uid, what, owner_id=None, file_name=None):
                 bot.send_message(admin, text, parse_mode='HTML')
             except Exception as e:
                 logger.error(f"Security: could not notify {admin}: {e}")
-    security_rows = [('🎯', 'Tried to reach', what_short, True)]
-    if owner_id is not None:
-        security_rows.append(('📦', 'Owner of item', str(owner_id), True))
-    security_rows.append(('🗑️', 'File removed', removed if removed else 'None'))
-    security_rows.append(('⛔', 'Action', 'New ban, bots stopped' if first_time else 'Already banned, bots stopped'))
-    send_group_log('security', user_id=uid, rows=security_rows)
     return first_time
 
 def _sec_notice_async(attr, obj):
@@ -5344,7 +5971,7 @@ def create_main_menu_inline(user_id):
                NavButton('📊 Statistics', callback_data='stats'))
     markup.row(NavButton('📦 Module Install', callback_data='manual_install'),
                NavButton('🆘 Help', callback_data='user_help'))
-    markup.row(NavButton('👥 Referral', callback_data='referral'))
+    markup.row(NavButton('👥 Referral', callback_data='referral'), NavButton('🎨 Theme', callback_data='v33_theme'))
     markup.row(NavButton('📢 Updates', url=f'https://t.me/{UPDATE_CHANNEL.replace("@", "")}'),
                NavButton('📞 Support', url=f'https://t.me/{YOUR_USERNAME.replace("@", "")}'))
     if user_id in admin_ids:
@@ -6568,16 +7195,19 @@ def import_confirm_callback(call):
     except ValueError:
         bot.answer_callback_query(call.id, 'Invalid action.', show_alert=True)
         return
-    with IMPORT_LOCK:
+    deny = None
+    with IMPORT_LOCK:                                # v32: no network call while the lock is held
         _expire_pending_imports()
         entry = PENDING_IMPORT_CONFIRM.get(token)
         if not entry:
-            bot.answer_callback_query(call.id, '⚠️ This request expired. Start the restore again.', show_alert=True)
-            return
-        if entry['user_id'] != uid:
-            bot.answer_callback_query(call.id, '⚠️ This is not your request.', show_alert=True)
-            return
-        PENDING_IMPORT_CONFIRM.pop(token, None)      # one use only
+            deny = '⚠️ This request expired. Start the restore again.'
+        elif entry['user_id'] != uid:
+            deny = '⚠️ This is not your request.'
+        else:
+            PENDING_IMPORT_CONFIRM.pop(token, None)  # one use only
+    if deny:
+        bot.answer_callback_query(call.id, deny, show_alert=True)
+        return
     try:
         if action != 'yes':
             bot.answer_callback_query(call.id, 'Cancelled.')
@@ -7418,6 +8048,7 @@ def create_subscription_menu():
 
 def create_admin_settings_menu():
     markup = NavMenu(row_width=2)
+    markup.row(NavButton('🎨 Global Theme', callback_data='v33_admin_theme'))
     markup.row(
         NavButton('📊 System Info', callback_data='system_info'),
         NavButton('📈 Bot Performance', callback_data='bot_performance')
@@ -8335,10 +8966,6 @@ def _gh_finish(ctx, main):
         raise
     _gh_say(ctx, summary + ('\n✅ Deploy ho gaya. Details neeche wale message mein hain.' if ok
                             else '\n⚠️ Deploy poora nahi hua. Reason neeche bheja gaya hai.'))
-    if ok:
-        send_group_log('upload', user_id=user_id, name=ctx.get('uploader'),
-                       rows=[('📄', 'File', str(zip_name), True), ('🧩', 'Type', 'ZIP'),
-                             ('💾', 'Size', f"{len(data) / 1024:.1f} KB"), ('📥', 'Source', 'GitHub deploy')])
     if not ok and err:
         _safe_send(chat_id, ui_warn('Upload Problem', ui_esc(err)))
 
@@ -9530,7 +10157,19 @@ def _user_running(user_id):
 
 
 def _main_menu_text(user_name, user_id, user_status, days_left, current_files, limit_str, back=False):
-    """The main-menu card (welcome and 'back to main')."""
+    """The main-menu card (welcome and 'back to main'). v33 framed card; the v32 card is the fallback."""
+    try:
+        limit_num0 = int(str(limit_str).replace(',', '')) if str(limit_str).replace(',', '').isdigit() else 0
+        live0 = len(_user_running(user_id))
+        return v33_dashboard_text(user_name, user_id, user_status, days_left, current_files,
+                                  limit_num0 if limit_num0 > 0 else float('inf'), live0, back=back)
+    except Exception as e:
+        logger.warning("Dashboard card fell back to the plain text (%s)", type(e).__name__)
+    return _main_menu_text_v32(user_name, user_id, user_status, days_left, current_files, limit_str, back=back)
+
+
+def _main_menu_text_v32(user_name, user_id, user_status, days_left, current_files, limit_str, back=False):
+    """The v32 main-menu card (fallback)."""
     try:
         limit_num = int(str(limit_str).replace(',', '')) if str(limit_str).replace(',', '').isdigit() else 0
     except Exception:
@@ -9599,7 +10238,6 @@ def _logic_send_welcome(message, actor=None):
             bot.send_message(OWNER_ID, owner_notification, parse_mode='HTML')
         except Exception as e:
             logger.error(f"⚠️ Failed to notify owner about new user {user_id}: {e}")
-        send_group_log('join', user_id=user_id, name=user_name, username=getattr(who, 'username', None))
 
     file_limit = get_user_file_limit(user_id)
     current_files = get_user_file_count(user_id)
@@ -9623,9 +10261,10 @@ def _logic_send_welcome(message, actor=None):
 
     welcome_msg_text = _main_menu_text(user_name, user_id, user_status, days_left, current_files, limit_str)
     try:
-        bot.send_message(chat_id, welcome_msg_text, reply_markup=create_main_menu_inline(user_id), parse_mode='HTML')
+        return _v33_send_dashboard(chat_id, welcome_msg_text, create_main_menu_inline(user_id))
     except Exception as e:
         logger.error(f"Error sending welcome to {user_id}: {e}", exc_info=True)
+        return None
 
 def _logic_updates_channel(message):
     markup = NavMenu()
@@ -10050,7 +10689,7 @@ def command_send_welcome(message):
         _logic_help(message)
     else:
         _nav_reset_chat(message)
-        _logic_send_welcome(message)
+        v33_start_async(message)     # v33: the animation and the dashboard run in their own thread; the handler returns at once
 
 
 @bot.message_handler(commands=['cancel'])
@@ -10375,12 +11014,6 @@ def _handle_direct_upload(message, user_id, chat_id, file_name, file_ext, data, 
     safety checks (file size, file count, safe archive extraction) are done before this and inside _deploy_upload."""
     file_type = file_ext[1:]
     ok, err = _deploy_upload(user_id, file_name, file_type, data, message)
-    if ok:
-        who = getattr(message, 'from_user', None)
-        send_group_log('upload', user_id=user_id, name=getattr(who, 'first_name', None),
-                       username=getattr(who, 'username', None),
-                       rows=[('📄', 'File', str(file_name), True), ('🧩', 'Type', file_type.upper()),
-                             ('💾', 'Size', f"{len(data) / 1024:.1f} KB"), ('📥', 'Source', 'Direct upload')])
     if not ok and err:
         _safe_send(chat_id, ui_warn('Upload Problem', ui_esc(err)))
 
@@ -10582,6 +11215,8 @@ def _handle_callbacks(call):
             bot.send_message(call.message.chat.id, gate[0], reply_markup=gate[1], parse_mode='HTML')
             return
 
+    if isinstance(data, str) and data.startswith('v33_'):
+        return _v33_route(call)
     try:
         if data == 'upload': upload_callback(call)
         elif data == 'gh_start': gh_start_callback(call)
@@ -11963,6 +12598,35 @@ def _gate_button_start(call, owner_id, file_name, file_type):
     return False
 
 
+def _panel_after_launch(launcher, chat_id, message_id, script_owner_id, file_name, file_type):
+    """v32: Start / Restart answer at once. Waiting for the script to come up (LAUNCH_WAIT_SECONDS) and refreshing the
+    panel run in a thread of their own. Before, every press held a handler thread for up to 40 seconds; enough presses
+    at once used up all handler threads and the bot stopped replying until a restart."""
+    def _run():
+        try:
+            launcher.join(timeout=LAUNCH_WAIT_SECONDS)
+            time.sleep(0.5)
+            is_now_running = is_bot_running(script_owner_id, file_name)
+            if is_now_running:
+                status_text = '🟢 Running'
+            elif launcher.is_alive():
+                status_text = '🟡 Still starting (installing modules?). Open Check Files again in a moment'
+            else:
+                status_text = '🔴 Not running. See the message above or the logs'
+            try:
+                bot.edit_message_text(
+                    _control_panel_text(script_owner_id, file_name, file_type, status_text),
+                    chat_id, message_id,
+                    reply_markup=create_control_buttons(script_owner_id, file_name, is_now_running), parse_mode='HTML'
+                )
+            except telebot.apihelper.ApiTelegramException as e:
+                if "message is not modified" not in str(e):
+                    logger.warning("Panel not refreshed after launch of %s (%s)", file_name, type(e).__name__)
+        except Exception:
+            logger.exception("Panel update after launch failed")
+    threading.Thread(target=_run, name='panel-after-launch', daemon=True).start()
+
+
 def start_bot_callback(call):
     try:
         _, script_owner_id_str, file_name = call.data.split('_', 2)
@@ -12012,30 +12676,8 @@ def start_bot_callback(call):
 
         # The launcher first test-runs the script for about 5 seconds, so wait for it to finish.
         # Otherwise the panel keeps showing "Starting" with a Start button after the script is already up.
-        launcher.join(timeout=LAUNCH_WAIT_SECONDS)
-        time.sleep(0.5)
-        is_now_running = is_bot_running(script_owner_id, file_name)
-        if is_now_running:
-            status_text = '🟢 Running'
-        elif launcher.is_alive():
-            status_text = '🟡 Still starting (installing modules?). Open Check Files again in a moment'
-        else:
-            status_text = '🔴 Not running. See the message above or the logs'
-        if is_now_running:
-            by_admin = requesting_user_id != script_owner_id
-            send_group_log('start', user_id=script_owner_id,
-                           rows=[('📄', 'File', file_name, True), ('🧩', 'Type', file_type.upper()),
-                                 ('👮', 'Started by', 'Admin' if by_admin else 'Owner of the file')],
-                           note=('Started by an admin from the panel.' if by_admin else None))
-        try:
-            bot.edit_message_text(
-                _control_panel_text(script_owner_id, file_name, file_type, status_text),
-                chat_id_for_reply, call.message.message_id,
-                reply_markup=create_control_buttons(script_owner_id, file_name, is_now_running), parse_mode='HTML'
-            )
-        except telebot.apihelper.ApiTelegramException as e:
-             if "message is not modified" in str(e): logger.warning(f"Msg not modified after starting {file_name}")
-             else: raise
+        # v32: the panel is refreshed from a thread of its own; this handler thread returns at once.
+        _panel_after_launch(launcher, chat_id_for_reply, call.message.message_id, script_owner_id, file_name, file_type)
     except (ValueError, IndexError) as e:
         logger.error(f"Error parsing start callback '{call.data}': {e}")
         bot.answer_callback_query(call.id, "Error: Invalid start command.", show_alert=True)
@@ -12101,11 +12743,6 @@ def stop_bot_callback(call):
             kill_process_tree(process_info)
             _forget_script(script_key); logger.info(f"Removed {script_key} from running after stop.")
         else: logger.warning(f"Script {script_key} running by psutil but not in bot_scripts dict.")
-        by_admin = requesting_user_id != script_owner_id
-        send_group_log('stop', user_id=script_owner_id,
-                       rows=[('📄', 'File', file_name, True), ('🧩', 'Type', str(file_type).upper()),
-                             ('👮', 'Stopped by', 'Admin' if by_admin else 'Owner of the file')],
-                       note=('Stopped by an admin from the panel.' if by_admin else None))
 
         try:
             bot.edit_message_text(
@@ -12173,24 +12810,8 @@ def restart_bot_callback(call):
                                                         ui_row('🧩', 'Type', file_type)), parse_mode='HTML'); return
         launcher.start()
 
-        launcher.join(timeout=LAUNCH_WAIT_SECONDS)
-        time.sleep(0.5)
-        is_now_running = is_bot_running(script_owner_id, file_name) 
-        if is_now_running:
-            status_text = '🟢 Running'
-        elif launcher.is_alive():
-            status_text = '🟡 Still starting (installing modules?). Open Check Files again in a moment'
-        else:
-            status_text = '🔴 Not running. See the message above or the logs'
-        try:
-            bot.edit_message_text(
-                _control_panel_text(script_owner_id, file_name, file_type, status_text),
-                chat_id_for_reply, call.message.message_id,
-                reply_markup=create_control_buttons(script_owner_id, file_name, is_now_running), parse_mode='HTML'
-            )
-        except telebot.apihelper.ApiTelegramException as e:
-             if "message is not modified" in str(e): logger.warning(f"Msg not modified (restart {file_name})")
-             else: raise
+        # v32: the panel is refreshed from a thread of its own; this handler thread returns at once.
+        _panel_after_launch(launcher, chat_id_for_reply, call.message.message_id, script_owner_id, file_name, file_type)
     except (ValueError, IndexError) as e:
         logger.error(f"Error parsing restart callback '{call.data}': {e}")
         bot.answer_callback_query(call.id, "Error: Invalid restart command.", show_alert=True)
@@ -13051,8 +13672,7 @@ def process_ban_user(message):
         if user_id in admin_ids: bot.reply_to(message, ui_warn('Not Allowed', 'Cannot ban admin.', foot='Pick a different user.'), parse_mode='HTML'); return
         
         if ban_user_db(user_id, reason, admin_id):
-            send_group_log('ban', user_id=user_id, rows=[('📝', 'Reason', str(reason)[:200]),
-                                                        ('👮', 'By admin', str(admin_id), True)])
+            _owner_ban_dm(user_id, reason, admin_id)
             bot.reply_to(message, ui_ok('User Banned', ui_row('👤', 'User', user_id, code=True), ui_row('📝', 'Reason', reason)), parse_mode='HTML')
             # Stop all scripts for banned user
             autostart_clear(owner_id=user_id)
@@ -13389,9 +14009,7 @@ def _um_do_ban(user_id, reason, admin_id, until=None, exclude_chat=None):
         return "already banned permanently"
     if not ban_user_db(user_id, reason, admin_id, until=until):
         return "database error"
-    send_group_log('ban', user_id=user_id, rows=[('📝', 'Reason', str(reason)[:200]),
-                                                ('⏳', 'Duration', 'Temporary' if until is not None else 'Permanent'),
-                                                ('👮', 'By admin', str(admin_id), True)])
+    _owner_ban_dm(user_id, reason, admin_id, duration='Temporary' if until is not None else 'Permanent')
     try:
         _stop_user_scripts(user_id)
     except Exception:
@@ -15601,6 +16219,7 @@ if __name__ == '__main__':
     auto_restore_on_boot()       # a wiped install (redeploy without a Volume) gets its data back from the pinned Telegram backup
     start_auto_resume()
     start_auto_backup()
+    threading.Thread(target=v33_validate_custom_emojis, daemon=True, name='v33-emoji-check').start()
     logger.info("Starting polling...")
     try:
         run_polling_forever()
