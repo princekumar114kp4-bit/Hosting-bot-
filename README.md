@@ -1,5 +1,44 @@
 # Hosting-bot-
 
+## v33: premium look (current)
+What's new (look and feel only, security and features unchanged from v32):
+- Framed cards with a fixed 18-character divider, small-caps text, progress bars and step indicators. Card text is HTML-escaped, so a hostile user name cannot break a message.
+- Six colour themes (Cyber Neon, Obsidian Lux, Royal Gold, Matrix Dark, Crimson Lux, Aurora Glass). Auto Rotate changes the theme every 5 minutes. A user can pick a theme with the new 🎨 Theme button on the main menu, and the owner sets the default with 🎨 Global Theme in Admin Settings. A user's own choice beats the owner default.
+- Coloured buttons follow the active theme. If Telegram refuses coloured or custom-emoji buttons, the bot sends the same message with plain buttons (and Unicode emoji in the label), and stops trying the refused kind until restart.
+- `/start` plays a short animation and then shows the dashboard. It runs in its own thread, so the handler returns at once.
+- Stray text gets a small NEED HELP card with Live Chat Owner and Open Home buttons. The welcome is no longer replayed.
+- `/` on the web service shows a dark status page with live stats. `/health` still returns JSON and now reports `v33`.
+- BOT_TOKEN is no longer written in the code. The bot exits at start with a clear message if it is missing.
+- Bot still sends nothing to groups. No store, deposit, invoice or wallet features were added.
+
+Railway environment variables:
+- `BOT_TOKEN` (REQUIRED now). Create a new token in BotFather first, because the old token was in a public repository and must be treated as leaked.
+- `OWNER_ID`, `OWNER_USERNAME`, `OWNER_NAME`, `OWNER_LINK` (owner contact and button link)
+- `BOT_TITLE` (default `DEMON HOSTING`), `BOT_USERNAME`, `POWERED_BY` (default `Demon Hosting`)
+- `OFFICIAL_CHANNEL_URL` (Updates button link)
+- `BUTTERFLY_EMOJI_ID`, `GHOST_EMOJI_ID`, `START_EFFECT_ID` (optional custom emoji and /start effect ids; leave empty to use Unicode emoji)
+- `WELCOME_VIDEO_FILE` (optional, default `welcome_video.mp4`; the video is sent only if this file sits next to bot.py)
+- `PORT` (web status page, set by Railway)
+
+Not yet verified live on Telegram (offline tests only):
+- Custom emoji and coloured buttons depend on Telegram accepting them. The fallback path is tested offline.
+- The /start effect and the reaction on the start message depend on Telegram.
+- The status page has been checked with a test client, not on the live Railway URL.
+
+Not included in v33 (left out on purpose or not yet done): the store and wallet features, deposit, UPI QR, invoices, PNG card images, the log box, the settings language picker, a full two-column menu redesign, the four-page admin panel redesign, the /setemoji /seteffect /getid commands, and live streaming of the dashboard text.
+
+Offline tests: `tests/run_tests.py`, `regress_run_tests.py`, `gate_tests.py`, `freeze_tests.py`, `loop_tests.py`, `no_group_tests.py`, `panel_tests.py` and `v33_tests.py` (card escaping, button fallback tiers, callback routes and size, theme rotation, /start timing, no group sends, status page, missing-token exit).
+
+## v32: no group logs, freeze fixes
+- The bot posts nothing to any group. The group log queue, all log cards and the `LOG_GROUP` setting are removed.
+- Ban and security events still reach the owner (and admins, for security) as a private message, and are still recorded in the local log and database.
+- Start and Restart no longer hold a bot thread while the script starts. The wait and the panel refresh run in a thread of their own. Many presses at once used up all bot threads, and the bot then stopped replying until a restart.
+- Bot threads raised from 20 to 32. The import confirm button no longer makes a network call while holding a lock.
+- Security is unchanged from v31: code check (HIGH blocks and bans, MEDIUM only warns), run-time watch, child environment allow-list, ban system, owner commands, referral lock off, private chats only.
+- Version shown as `v32`.
+- Offline tests only, not yet run live on Railway: `tests/run_tests.py` (15/15 normal allowed, 6/6 malicious blocked), `gate_tests.py`, `freeze_tests.py`, `loop_tests.py`, `no_group_tests.py` (no send to a group), `panel_tests.py`.
+- The bot token must not stay in the code. Rotate it in BotFather and set it as `BOT_TOKEN` in Railway.
+
 ## v31: polling loop fix (bot stops replying after a ban or a repeated update)
 
 - Root cause: the private-chat filter dropped some updates (group, banned user, repeated) before the library moved the update offset past them. Telegram sent the same unconfirmed update again at once, it was dropped again, and the polling loop spun in a tight loop. The dedup memory expired every 10 minutes, which re-armed the loop. This is why the log showed millions of "Dropped 1 re-delivered update" lines.
@@ -7,7 +46,7 @@
 - A handler or batch error never escapes into the polling thread. An update that fails 3 times is skipped for good and the offset keeps moving.
 - Watchdog: at most one polling recovery per 5 minutes. After 3 recoveries that did not help, while Telegram still answers, the process exits with code 1 (same `os._exit` path as before).
 - Logs: per-update drop lines are summarised once per 60 seconds. A global filter caps any repeated line at 10 per minute.
-- Log group: BOT STARTED and BOT STOPPED cards are no longer sent to the log group. Ban, file upload/hosting, user join, security, unban cards are unchanged.
+- Log group: BOT STARTED and BOT STOPPED cards are no longer sent to the log group. (The whole log group was removed in v32.)
 - Interim workaround for a deployed v30 bot: a quick restart on Railway clears the stall.
 - Version shown as `v31`.
 - Not run live. Checked with an offline fake-Telegram harness (`tests/loop_tests.py`: fails on v30, passes on v31), the freeze, gate and run test sets.
@@ -31,7 +70,7 @@
 
 - The bot works only in private chats. Updates from groups, supergroups and channels are dropped before any handler runs: no replies, no "not allowed" notes, no ban or security action, no new-user registration and no file download can start from a group. Inline queries are ignored.
 - A file uploaded in a group is never hosted. Uploads and commands work in private chats only.
-- The log cards still go to the log group (`LOG_GROUP`, default `@U_BOTS_Chats`). That path is unchanged.
+- The log cards still go to the log group (`LOG_GROUP`, default `@U_BOTS_Chats`). (Removed in v32.)
 - If a chat type cannot be read, the update is let through (only a known group, supergroup or channel is dropped).
 - A failed start now logs the real exception type and message to the bot log. The owner and admins get a short reason in their private chats. Users still see the same short card. A start that already sent its result no longer adds a second generic "failed" card.
 - Private chat behaviour is otherwise unchanged. Version shown as `v29`.
@@ -57,16 +96,20 @@
 - New owner commands: `/scanrules` (what is checked), `/allowfile`, `/banid <user id>` (same ban as the other tools, refuses owner and admins), `/purge <user id>` (stops the user's bots and deletes their folders and records, with path safety checks). `/bans` and `/unban` are unchanged.
 - Limits: static checks can be bypassed by determined obfuscation. Real isolation needs a container or a separate system user per hosted script.
 
-## v26: premium group log, referral lock off
+## v26: premium group log (removed in v32), referral lock off
 
 - The referral lock for new users is OFF (`REFERRAL_LOCK_COUNT = 0`). Nobody has to bring referrals before hosting. Referral links and rewards still work.
 - Group log cards have a new look: banner, colour dot line, event badge (NEW USER, FILE HOSTED, BOT STARTED, BOT STOPPED, SECURITY ALERT, BAN, UNBAN), a quote block with the fields, a running "Users on bot" count, the time in IST, and a footer with the version.
 - Security and ban cards get the user's first name when Telegram can give it (asked once, then remembered, in the log thread only).
 
-## v25: group log
+## v25: group log (removed in v32)
 
 - Events are posted as a premium card to the log group (default `@U_BOTS_Chats`).
 - Set the `LOG_GROUP` environment variable to change the group (a @username or a numeric chat id). An empty value turns the log off.
 - The bot must be a member of the group, as an admin, so it can post.
 - Logged: new users (first time they get in), file uploads and GitHub deploys, bot start and stop from the panel, bans, and security incidents.
 - Only names, ids, file names and sizes are logged. Message text, file contents and secrets are never logged.
+
+
+## v33 defaults (set in code)
+BOT_TITLE=HOSTING BOT, BOT_USERNAME=HostingUbot, OWNER_NAME=King's Bro, OFFICIAL_CHANNEL_URL=https://t.me/U_BOT_CHANNEL. Only BOT_TOKEN must be set in Railway. BUTTERFLY_EMOJI_ID, GHOST_EMOJI_ID and START_EFFECT_ID are optional; when empty, normal emoji are used.
