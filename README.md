@@ -1,6 +1,24 @@
 # Hosting-bot-
 
-## v33: premium look (current)
+## v34: theme buttons fixed, Cyber Neon default, visible /start animation (current)
+What changed from v33:
+- Theme buttons work. In v33, every inline button went to the "old button" note, so tapping a theme (or Back, or Open Home on the NEED HELP card) did nothing. The live inline buttons (`v33_` data and `back_to_main`) now go to the normal handler. If one of them fails, the user gets a short "try again" answer, never the old-button note. Genuinely old buttons still get the old-button note and the menu.
+- Cyber Neon is the default. New users and the global default both start on Cyber Neon. Auto Rotate is off by default and runs only when the owner picks Global Auto Rotate or a user picks Auto Rotate. The theme screens show "Current: Cyber Neon" with a check mark on the chosen theme. Theme choices are still saved in the database.
+- The /start animation is back and is staged: a first frame ("Awakening...", "Starting Hosting Engine...", "Loading Dashboard..."), then the dashboard card builds in three steps, then the full dashboard with its buttons replaces it. The intro card is removed after the dashboard is sent. Each Telegram call has a short time limit, so a slow call cannot hold the bot. One animation runs per person at a time, so rapid /start presses do not stack.
+- Draft preview, the start reaction, the flash message and the welcome video are optional. Each one is skipped quietly if Telegram refuses it. The draft preview switches itself off after the first refusal.
+- Each /start run writes one INFO log line saying which steps worked and which did not, with the reason (for example `start animation: frames ok, reaction rejected: ...`). Tokens are never written to the log.
+- The whole animation runs in its own thread. The /start handler returns at once.
+- Unchanged from v33: security scanner, bans, run-time watch, private-chat-only gate, owner DM alerts, no group posts, no token in the code (BOT_TOKEN from the environment only). Freeze protections and timeouts are kept.
+- `/health` now reports `v34`.
+
+Not yet verified live on Telegram (offline tests only):
+- The staged animation, the draft preview, the reaction and the flash depend on Telegram accepting them. The tests use a fake Telegram side.
+- Custom emoji and the /start effect depend on Telegram.
+- Railway: no new environment variables are needed. `START_EFFECT_ID`, `BUTTERFLY_EMOJI_ID`, `GHOST_EMOJI_ID`, `WELCOME_VIDEO_FILE` work as before.
+
+Offline tests: `tests/v34_tests.py` (theme buttons reach their handlers, Cyber Neon default, animation steps and timings, logs, guard, timeouts, handler not blocked), plus `v33_tests.py` (updated for v34), `run_tests.py`, `regress_run_tests.py`, `gate_tests.py`, `freeze_tests.py`, `loop_tests.py`, `no_group_tests.py` and `panel_tests.py`.
+
+## v33: premium look (history)
 What's new (look and feel only, security and features unchanged from v32):
 - Framed cards with a fixed 18-character divider, small-caps text, progress bars and step indicators. Card text is HTML-escaped, so a hostile user name cannot break a message.
 - Six colour themes (Cyber Neon, Obsidian Lux, Royal Gold, Matrix Dark, Crimson Lux, Aurora Glass). Auto Rotate changes the theme every 5 minutes. A user can pick a theme with the new 🎨 Theme button on the main menu, and the owner sets the default with 🎨 Global Theme in Admin Settings. A user's own choice beats the owner default.
@@ -109,7 +127,3 @@ Offline tests: `tests/run_tests.py`, `regress_run_tests.py`, `gate_tests.py`, `f
 - The bot must be a member of the group, as an admin, so it can post.
 - Logged: new users (first time they get in), file uploads and GitHub deploys, bot start and stop from the panel, bans, and security incidents.
 - Only names, ids, file names and sizes are logged. Message text, file contents and secrets are never logged.
-
-
-## v33 defaults (set in code)
-BOT_TITLE=HOSTING BOT, BOT_USERNAME=HostingUbot, OWNER_NAME=King's Bro, OFFICIAL_CHANNEL_URL=https://t.me/U_BOT_CHANNEL. Only BOT_TOKEN must be set in Railway. BUTTERFLY_EMOJI_ID, GHOST_EMOJI_ID and START_EFFECT_ID are optional; when empty, normal emoji are used.
