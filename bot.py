@@ -250,7 +250,7 @@ REFERRAL_LOCK_OPEN_CALLBACKS = ('referral', 'referral_lock_check', 'check_subscr
 PENDING_REFERRALS = {}                   # new user id -> referrer id, kept until the user passes the channel check
 BOT_USERNAME_CACHE = {'name': ''}
 HOST_START_TIME = time.time()
-BOT_VERSION = 'v33'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
+BOT_VERSION = 'v34'                    # shown in the start-up log, /health and Bot Information: tells which code really runs
 SHUTDOWN_EVENT = threading.Event()
 HEALTH_STATE = {'last_poll_start': None, 'poll_restarts': 0, 'last_error': ''}
 # v30: Telegram heartbeat. The polling side stamps it on every answer from Telegram (empty answers too), the handler
@@ -1661,8 +1661,12 @@ def v33_auto_theme(now=None):
     return THEME_ORDER[int(t // THEME_ROTATE_SEC) % len(THEME_ORDER)]
 
 
+V34_DEFAULT_THEME = 'cyber'                   # v34: nobody gets rotation unless an admin or the user picks Auto Rotate
+
+
 def v33_theme_key(uid=None):
-    """Per-user choice first ('auto' = rotate), then the admin's global choice, then auto rotation."""
+    """Per-user choice first ('auto' = rotate), then the admin's global choice ('auto' = rotate too),
+    then the default Cyber Neon. Rotation happens only when someone picked Auto Rotate."""
     if uid is None:
         uid = getattr(_ACTOR, 'uid', None)
     try:
@@ -1675,9 +1679,11 @@ def v33_theme_key(uid=None):
         glob = v33_pref('global')
         if glob in THEMES:
             return glob
+        if glob == 'auto':
+            return v33_auto_theme()
     except Exception:
         pass
-    return v33_auto_theme()
+    return V34_DEFAULT_THEME
 
 
 def v33_theme(uid=None):
@@ -1921,25 +1927,35 @@ def v33_send_need_help(message):
 def _v33_theme_view(uid, admin):
     if admin:
         glob = v33_pref('global')
-        current = THEMES[glob]['name'] if glob in THEMES else 'Auto Rotate'
+        if glob in THEMES:
+            current, chosen = THEMES[glob]['name'], glob
+        elif glob == 'auto':
+            current, chosen = 'Auto Rotate', 'auto'
+        else:                                    # nothing set: the default Cyber Neon is the chosen one
+            current, chosen = THEMES[V34_DEFAULT_THEME]['name'], V34_DEFAULT_THEME
         text = format_card('Global Theme', body_lines=[f"Current: <b>{html_escape(current)}</b>",
                                                         'Sabhi users par ye theme lagega, jab tak user apni choice na rakhe.',
                                                         f"Auto: har {THEME_ROTATE_SEC // 60} minute me badalta hai."],
                            footer=POWERED_BY, user_id=uid)
-        prefix, chosen = 'v33_gset:', glob if glob in THEMES else 'auto'
+        prefix = 'v33_gset:'
     else:
         mine = v33_pref('user:%s' % uid)
+        glob = v33_pref('global')
         if mine in THEMES:
-            current = THEMES[mine]['name']
+            current, chosen = THEMES[mine]['name'], mine
         elif mine == 'auto':
-            current = 'Auto Rotate'
-        else:
-            current = 'Admin default' if v33_pref('global') in THEMES else 'Auto Rotate'
+            current, chosen = 'Auto Rotate', 'auto'
+        elif glob in THEMES:
+            current, chosen = 'Admin default (%s)' % THEMES[glob]['name'], glob
+        elif glob == 'auto':
+            current, chosen = 'Admin default (Auto Rotate)', 'auto'
+        else:                                    # default: Cyber Neon, selected with a check mark
+            current, chosen = THEMES[V34_DEFAULT_THEME]['name'], V34_DEFAULT_THEME
         text = format_card('Theme', body_lines=[f"Current: <b>{html_escape(current)}</b>",
                                                  f"Auto: har {THEME_ROTATE_SEC // 60} minute me badalta hai.",
                                                  'Kisi bhi theme ko chuno ya Auto Rotate rakho.'],
                            footer=POWERED_BY, user_id=uid)
-        prefix, chosen = 'v33_set:', mine if (mine in THEMES or mine == 'auto') else None
+        prefix = 'v33_set:'
     markup = types.InlineKeyboardMarkup()
     for i in range(0, len(THEME_ORDER), 2):
         row = []
@@ -1994,7 +2010,7 @@ def _v33_callback(call):
             return safe_answer(call.id, 'Ye sirf admin ke liye hai.', alert=True)
         key = data.split(':', 1)[1]
         if key == 'auto':
-            v33_set_pref('global', None)
+            v33_set_pref('global', 'auto')       # v34: Auto Rotate is stored on purpose, it is no longer the default
         elif key in THEMES:
             v33_set_pref('global', key)
         else:
@@ -2003,21 +2019,97 @@ def _v33_callback(call):
     safe_answer(call.id)
 
 
-# ---- /start animation (runs in its own thread, never in the handler) -------------------------------------------------
-_V33_TL = threading.local()
+# ---- /start animation (v34): runs in its own thread, never in the handler ---------------------------------------------
+# Only calls that work in private chats: one message, then edits of that same message, then the dashboard.
+# Draft, reactions, the flash and the welcome video are extras: each may fail and the rest still runs.
+V34_ANIM_GUARD_SEC = 25.0        # one animation per person at a time; an older run no longer blocks a new /start
+V34_ANIM_DEADLINE_SEC = 9.0      # after this many seconds the optional extras are skipped
+V34_CALL_TIMEOUT_SEC = 4.0       # each Telegram call of the animation is waited for at most this long
+V34_VIDEO_TIMEOUT_SEC = 12.0
+_V34_ANIM_LOCK = threading.Lock()
+_V34_ANIM_ACTIVE = {}            # user id -> monotonic start time
+_V34_DRAFT = {'enabled': True}   # switched off for good after the first failure
 
 
-def _v33_reaction(chat_id, message_id, candidates):
+def _v34_anim_begin(uid):
+    now = time.monotonic()
+    with _V34_ANIM_LOCK:
+        started = _V34_ANIM_ACTIVE.get(uid)
+        if started is not None and now - started < V34_ANIM_GUARD_SEC:
+            return False
+        _V34_ANIM_ACTIVE[uid] = now
+        return True
+
+
+def _v34_anim_end(uid):
+    with _V34_ANIM_LOCK:
+        _V34_ANIM_ACTIVE.pop(uid, None)
+
+
+def _v34_reason(exc):
+    """Short, token-free reason for the log: the error type and Telegram's own short description."""
+    name = type(exc).__name__
+    desc = str(getattr(exc, 'description', '') or '')
+    desc = re.sub(r'\d{8,12}:[A-Za-z0-9_-]{30,}', '[hidden]', redact_secrets(desc))[:80]
+    return name + (': ' + desc if desc else '')
+
+
+def _v34_call(timeout, fn, *args, **kwargs):
+    """One Telegram call with a hard wait limit. Returns (ok, result, reason). Never raises."""
+    box = {}
+
+    def run():
+        try:
+            box['r'] = fn(*args, **kwargs)
+        except Exception as e:           # noqa: BLE001 - every failure is reported, none is raised
+            box['e'] = e
+
+    worker = threading.Thread(target=run, daemon=True, name='v34-call')
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        return False, None, 'timeout'
+    if 'e' in box:
+        return False, None, _v34_reason(box['e'])
+    return True, box.get('r'), ''
+
+
+def _v34_step(steps, name, ok, reason=''):
+    steps.append((name, 'ok' if ok else 'failed', reason))
+
+
+def _v34_frame(n):
+    title = html_escape(BOT_TITLE)
+    if n == 1:
+        return f"•    🦋    ✦\n<i>Awakening {title}…</i>"
+    if n == 2:
+        return "  ✦   🦋   ✦\n<i>Starting Hosting Engine…</i>"
+    return "✨  🦋  ✨\n<i>Loading Dashboard…</i>"
+
+
+def _v34_stage(n):
+    """The dashboard card, built in three stages on the same message."""
+    title = html_escape(BOT_TITLE)
+    bars = ['▰▱▱  Building dashboard…', '▰▰▱  Checking your plan and files…', '▰▰▰  Dashboard ready']
+    return f"🦋 <b>{title}</b>\n{bars[n - 1]}"
+
+
+def _v34_reaction(chat_id, message_id, candidates):
+    """Tries the candidates in order. Returns (ok, reason of the last failure)."""
+    why = 'no usable reaction'
     for kind, value in candidates:
         if not value:
             continue
         try:
             rt = types.ReactionTypeCustomEmoji(value) if kind == 'custom' else types.ReactionTypeEmoji(value)
-            bot.set_message_reaction(chat_id, message_id, [rt])
-            return True
-        except Exception:
+        except Exception as e:           # noqa: BLE001
+            why = _v34_reason(e)
             continue
-    return False
+        ok, _, reason = _v34_call(V34_CALL_TIMEOUT_SEC, bot.set_message_reaction, chat_id, message_id, [rt])
+        if ok:
+            return True, ''
+        why = reason
+    return False, why
 
 
 def _v33_clear_reaction_later(chat_id, message_id, delay=3.2):
@@ -2031,69 +2123,149 @@ def _v33_clear_reaction_later(chat_id, message_id, delay=3.2):
     t.start()
 
 
-def _v33_edit_or_send(chat_id, msg_id, text):
-    try:
-        if msg_id is None:
-            return bot.send_message(chat_id, text, parse_mode='HTML')
-        bot.edit_message_text(text, chat_id, msg_id, parse_mode='HTML')
-        return None
-    except Exception:
-        return None
+def _v34_log(steps):
+    parts = []
+    for name, status, reason in steps:
+        if status == 'ok':
+            parts.append(f"{name} ok")
+        else:
+            parts.append(f"{name} {status}" + (f": {reason}" if reason else ''))
+    logger.info("start animation: %s", ', '.join(parts) if parts else 'nothing to do')
 
 
-def _v33_start_sequence(message):
+def _v34_send_video(chat_id, path):
+    with open(path, 'rb') as fh:
+        return bot.send_video(chat_id, fh, supports_streaming=True)
+
+
+def _v34_run(message, steps):
     chat_id, uid, mid = message.chat.id, message.from_user.id, message.message_id
+    t0 = time.monotonic()
+
+    def late():
+        return time.monotonic() - t0 > V34_ANIM_DEADLINE_SEC
+
     animate = not is_user_banned(uid)
-    try:
-        if animate:
+    intro = None
+    if animate:
+        # 1. draft (optional): switched off for good after the first failure, never the only path
+        if not _V34_DRAFT['enabled']:
+            steps.append(('draft', 'off', ''))
+        elif not hasattr(bot, 'send_message_draft'):
+            _V34_DRAFT['enabled'] = False
+            steps.append(('draft', 'unsupported', ''))
+        else:
+            ok, _, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.send_message_draft, chat_id, 1, 'Awakening…')
+            if not ok:
+                _V34_DRAFT['enabled'] = False
+            steps.append(('draft', 'ok' if ok else 'rejected', '' if ok else why))
+
+        # 2. ghost reaction on the /start message (optional, removed after about 3.2 seconds)
+        if not late():
             ghost = [('custom', GHOST_EMOJI_ID), ('emoji', '👻'), ('emoji', '⚡'), ('emoji', '🔥')]
-            if _v33_reaction(chat_id, mid, ghost):
+            ok, why = _v34_reaction(chat_id, mid, ghost)
+            if ok:
                 _v33_clear_reaction_later(chat_id, mid)
-            flash = bot.send_message(chat_id, '🦋  ✦  🦋', reply_markup=types.ReplyKeyboardRemove())
-            time.sleep(0.30)
-            try:
-                bot.delete_message(chat_id, flash.message_id)
-            except Exception:
-                pass
-            intro = bot.send_message(chat_id, f"•    🦋    ✦\n<i>Awakening {html_escape(BOT_TITLE)}…</i>", parse_mode='HTML')
-            time.sleep(0.22)
-            try:
-                bot.edit_message_text(f"  ✦   🦋   ✦\n<i>Starting Hosting Engine…</i>", chat_id, intro.message_id, parse_mode='HTML')
-            except Exception:
-                pass
-            time.sleep(0.20)
-            try:
-                bot.edit_message_text(f"✨  🦋  ✨\n<i>Loading Dashboard…</i>", chat_id, intro.message_id, parse_mode='HTML')
-            except Exception:
-                pass
+            steps.append(('reaction', 'ok' if ok else 'rejected', why))
+
+        # 3. flash (optional)
+        if not late():
+            ok, flash, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.send_message, chat_id, '🦋  ✦  🦋',
+                                       reply_markup=types.ReplyKeyboardRemove())
+            if ok and flash is not None:
+                time.sleep(0.30)
+                _v34_call(V34_CALL_TIMEOUT_SEC, bot.delete_message, chat_id, flash.message_id)
+                steps.append(('flash', 'ok', ''))
+            else:
+                steps.append(('flash', 'failed', why))
+
+        # 4. the three intro frames: first a message, then edits of that same message
+        ok, intro, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.send_message, chat_id, _v34_frame(1),
+                                   parse_mode='HTML', ui_raw=True)
+        if not ok or intro is None:
+            intro = None
+            steps.append(('frames', 'failed', why))
+        else:
+            frames_ok = True
+            for n, pause in ((2, 0.22), (3, 0.20)):
+                time.sleep(pause)
+                ok, _, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.edit_message_text, _v34_frame(n),
+                                       chat_id=chat_id, message_id=intro.message_id, parse_mode='HTML', ui_raw=True)
+                if not ok and frames_ok:
+                    frames_ok = False
+                    steps.append(('frames', 'partly failed', why))
             time.sleep(0.18)
-            try:
-                bot.delete_message(chat_id, intro.message_id)
-            except Exception:
-                pass
+            if frames_ok:
+                steps.append(('frames', 'ok', ''))
+
+            # 5. the dashboard card in three stages on the same message (about 0.13 seconds each)
+            if not late():
+                stages_ok = True
+                for n in (1, 2, 3):
+                    ok, _, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.edit_message_text, _v34_stage(n),
+                                           chat_id=chat_id, message_id=intro.message_id, parse_mode='HTML', ui_raw=True)
+                    if not ok and stages_ok:
+                        stages_ok = False
+                        steps.append(('card stages', 'partly failed', why))
+                    time.sleep(0.13)
+                if stages_ok:
+                    steps.append(('card stages', 'ok', ''))
+
+        # 6. welcome video (optional, only when the file exists)
         video = os.path.join(os.path.dirname(os.path.abspath(__file__)), os.path.basename(WELCOME_VIDEO_FILE))
-        if animate and os.path.isfile(video):
-            try:
-                with open(video, 'rb') as fh:
-                    bot.send_video(chat_id, fh, supports_streaming=True)
-            except Exception as e:
-                logger.warning("Welcome video not sent (%s)", type(e).__name__)
-        _V33_TL.effect = START_EFFECT_ID or None
-        try:
-            sent = _logic_send_welcome(message)
-        finally:
-            _V33_TL.effect = None
-        if animate and sent is not None:
-            if _v33_reaction(chat_id, sent.message_id, [('custom', BUTTERFLY_EMOJI_ID), ('emoji', '🕊'), ('emoji', '⚡'), ('emoji', '🎉')]):
-                _v33_clear_reaction_later(chat_id, sent.message_id)
-    except Exception as e:
+        if os.path.isfile(video) and not late():
+            ok, _, why = _v34_call(V34_VIDEO_TIMEOUT_SEC, _v34_send_video, chat_id, video)
+            steps.append(('video', 'ok' if ok else 'failed', why))
+
+    # 7. the full dashboard with its buttons (same code path as before, the animation card is removed after it)
+    _V33_TL.effect = START_EFFECT_ID or None
+    try:
+        sent = _logic_send_welcome(message)
+    finally:
+        _V33_TL.effect = None
+    steps.append(('dashboard', 'ok' if sent is not None else 'not sent', ''))
+    if intro is not None:
+        ok, _, why = _v34_call(V34_CALL_TIMEOUT_SEC, bot.delete_message, chat_id, intro.message_id)
+        if not ok:
+            steps.append(('card cleanup', 'failed', why))
+
+    # 8. butterfly reaction on the dashboard (optional)
+    if animate and sent is not None and not late():
+        ok, why = _v34_reaction(chat_id, sent.message_id, [('custom', BUTTERFLY_EMOJI_ID), ('emoji', '🕊'), ('emoji', '⚡'), ('emoji', '🎉')])
+        if ok:
+            _v33_clear_reaction_later(chat_id, sent.message_id)
+        steps.append(('butterfly reaction', 'ok' if ok else 'rejected', why))
+
+
+def _v34_thread_main(message):
+    uid = message.from_user.id
+    steps = []
+    try:
+        _v34_run(message, steps)
+    except Exception as e:               # noqa: BLE001 - logged once, the handler is never affected
         logger.error("Start sequence stopped early (%s)", type(e).__name__, exc_info=True)
+    finally:
+        try:
+            _v34_log(steps)
+        except Exception:
+            pass
+        _v34_anim_end(uid)
 
 
-def v33_start_async(message):
-    """Called by /start: returns at once. The thread keeps the animation and the dashboard off the handler."""
-    t = threading.Thread(target=_v33_start_sequence, args=(message,), daemon=True, name='v33-start')
-    t.start()
+def v34_start_async(message):
+    """Called by /start: returns at once. One animation per person at a time, so rapid /start presses do not stack."""
+    uid = message.from_user.id
+    if not _v34_anim_begin(uid):
+        logger.debug("start animation already running for this user; extra /start ignored")
+        return
+    try:
+        threading.Thread(target=_v34_thread_main, args=(message,), daemon=True, name='v34-start').start()
+    except Exception:
+        _v34_anim_end(uid)
+        logger.error("Start animation could not be started")
+
+
+_V33_TL = threading.local()   # per-thread /start effect id (set only by the start sequence)
 
 
 def _v33_extra_send_kwargs():
@@ -10689,7 +10861,7 @@ def command_send_welcome(message):
         _logic_help(message)
     else:
         _nav_reset_chat(message)
-        v33_start_async(message)     # v33: the animation and the dashboard run in their own thread; the handler returns at once
+        v34_start_async(message)     # v34: the animation and the dashboard run in their own thread; the handler returns at once
 
 
 @bot.message_handler(commands=['cancel'])
@@ -11139,9 +11311,26 @@ def _handle_file_upload_doc_body(message):
             dl_pm.fail()
 
 # --- Callback Query Handlers (for Inline Buttons) ---
+V34_LIVE_INLINE_PREFIX = 'v33_'              # inline buttons of the v33/v34 screens (themes, NEED HELP card)
+V34_LIVE_INLINE_EXACT = ('back_to_main',)    # the Back and Open Home buttons on those screens
+
+
+def _v34_is_live_inline(data):
+    return isinstance(data, str) and (data.startswith(V34_LIVE_INLINE_PREFIX) or data in V34_LIVE_INLINE_EXACT)
+
+
 @bot.callback_query_handler(func=lambda call: True)
 def legacy_inline_callback(call):
-    """Inline buttons in messages sent before the keyboard upgrade: tell the person and show the menu."""
+    """Every inline button lands here. Live buttons of the current screens go to the normal handler; only a
+    genuinely old button gets the 'old button' note. Never raises."""
+    data = getattr(call, 'data', None)
+    if _v34_is_live_inline(data):
+        try:
+            handle_callbacks(call)
+        except Exception:
+            logger.error("Inline button %s failed (%s)", str(data)[:40], type(sys.exc_info()[1]).__name__, exc_info=True)
+            safe_answer(getattr(call, 'id', None), 'Kuch gadbad ho gayi, dobara try karo.')
+        return
     try:
         bot.answer_callback_query(call.id, "Ye button purana hai, menu se dobara try karo.")
     except Exception:
